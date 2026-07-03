@@ -25,7 +25,7 @@ local LOG_PATH = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.10.1] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.10.2] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -1277,12 +1277,26 @@ function provider.processRenderedPhotos(functionContext, exportContext)
     -- to 30s if LR holds the write lock. BEGIN IMMEDIATE asks for the
     -- writer slot cleanly under WAL mode so we queue properly behind any
     -- in-flight LR writes instead of racing.
+    --
+    -- v0.10.2: the flag-clear is now DEFERRED to an async task instead of
+    -- running synchronously here. Running the sqlite3 COMMIT inline (still
+    -- inside processRenderedPhotos, i.e. inside LR's publish operation)
+    -- advanced the catalog WAL while LR held its own read-snapshot for the
+    -- publish, invalidating it → LR's next bookkeeping write (variablesTable,
+    -- libraryImageDevelopHistoryStep, imageDevelopSettings) failed with
+    -- SQLITE_BUSY_SNAPSHOT (error 517) and popped "database is locked" /
+    -- "Can't update this collection". The `.timeout`/BEGIN IMMEDIATE only
+    -- protect OUR write; they can't stop LR's snapshot from going stale.
+    -- Handing the write to a short-sleep async task lets LR commit and
+    -- finalize the publish first, so the external write lands AFTER the
+    -- publish transaction rather than racing inside it.
     if #clearedPhotoIds > 0 then
         local catalog = LrApplication.activeCatalog()
         local catalogPath = catalog:getPath()
         local collId = publishedCollection and publishedCollection.localIdentifier or nil
         if catalogPath and collId then
             local ids = table.concat(clearedPhotoIds, ',')
+            local nCleared = #clearedPhotoIds
             local sql = 'BEGIN IMMEDIATE;'
                      .. ' UPDATE AgRemotePhoto SET photoNeedsUpdating = 0'
                      .. ' WHERE collection = ' .. collId
@@ -1293,8 +1307,12 @@ function provider.processRenderedPhotos(functionContext, exportContext)
                 shellEscape('.timeout 30000'),
                 shellEscape(catalogPath),
                 shellEscape(sql))
-            local rc = execResilient(cmd, 'flag-clear')
-            log(string.format('  batched flag-clear: %d photos, rc=%d', #clearedPhotoIds, rc))
+            LrTasks.startAsyncTask(function()
+                LrTasks.sleep(3)  -- let LR commit + finalize the publish, then go idle
+                local rc = execResilient(cmd, 'flag-clear-deferred')
+                log(string.format('  deferred flag-clear: %d photos, rc=%d', nCleared, rc))
+            end)
+            log(string.format('  flag-clear scheduled (deferred, 3s): %d photos', nCleared))
         else
             log('  skipped batched flag-clear — missing catalogPath or collId')
         end

@@ -1,5 +1,32 @@
 # lr-immich changelog
 
+## 0.10.2 — 2026-07-03 — defer the post-publish flag-clear (fixes 517 "database is locked")
+
+Publishing (any REPLACE, i.e. any re-publish) intermittently popped LrC
+dialogs: **"An internal error has occurred … database is locked … (error
+code 517)"** and **"Can't update this collection"**, on SQL like
+`UPDATE Adobe_variablesTable`, `INSERT INTO Adobe_libraryImageDevelopHistoryStep`,
+`UPDATE Adobe_imageDevelopSettings`.
+
+Root cause: the batched `photoNeedsUpdating = 0` flag-clear ran an external
+`sqlite3` `BEGIN IMMEDIATE … COMMIT` **synchronously inside
+`processRenderedPhotos`** — i.e. while LrC still held its own read-snapshot
+for the in-flight publish. Our COMMIT advanced the catalog WAL, LrC's snapshot
+went stale, and LrC's very next bookkeeping write failed with
+`SQLITE_BUSY_SNAPSHOT` (517). The `.timeout 30000` / `BEGIN IMMEDIATE` only
+protect *our* write; they can't keep LrC's snapshot fresh. (The old note that
+"WAL makes external writes safe" held only when LrC was otherwise idle.)
+
+Fix: hand the flag-clear to `LrTasks.startAsyncTask` with a 3s sleep, so it
+runs *after* LrC commits and finalizes the publish — the external write now
+lands after the publish transaction instead of racing inside it. Behavior is
+otherwise unchanged (photos still drop out of "Modified to Re-Publish"); the
+clear just happens a few seconds later. Log line is now `deferred flag-clear`.
+
+- `publishServiceProvider.lua`: REPLACE-path flag-clear deferred; log tag → v0.10.2.
+- `pushSelected.lua`: same fix applied to its grouped flag-clear; log tag →
+  `pushSelected/v0.10.2`. Both publish entry points are now race-free.
+
 ## 0.10.1 — 2026-06-23 — auto-purge the REPLACE trashed-shadow
 
 Under upload-only (0.10.0) every republish is a REPLACE, and Immich's

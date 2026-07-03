@@ -48,7 +48,7 @@ local LOG_PATH  = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.10.1] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.10.2] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -673,6 +673,11 @@ local function pushSelected()
         end
 
         -- Batched flag-clear (one sqlite3 invocation, grouped by collection).
+        -- v0.10.2: DEFERRED via async task — see publishServiceProvider.lua.
+        -- Running the sqlite3 COMMIT synchronously here advanced the catalog
+        -- WAL while LR held a read-snapshot, poisoning it → LR writes failed
+        -- with SQLITE_BUSY_SNAPSHOT (error 517, "database is locked"). The 3s
+        -- sleep lets LR settle so our write lands after LR's, not inside it.
         if #clearedEntries > 0 then
             local catalogPath = catalog:getPath()
             if catalogPath then
@@ -695,10 +700,16 @@ local function pushSelected()
                     shellEscape('.timeout 30000'),
                     shellEscape(catalogPath),
                     shellEscape(table.concat(sqlParts)))
-                local rc = execResilient(cmd, 'flag-clear')
+                local nEntries = #clearedEntries
                 local nc = 0; for _ in pairs(byColl) do nc = nc + 1 end
-                log(string.format('  batched flag-clear: %d photos across %d collection(s), rc=%d',
-                    #clearedEntries, nc, rc))
+                LrTasks.startAsyncTask(function()
+                    LrTasks.sleep(3)  -- let LR commit + go idle before we write
+                    local rc = execResilient(cmd, 'flag-clear-deferred')
+                    log(string.format('  deferred flag-clear: %d photos across %d collection(s), rc=%d',
+                        nEntries, nc, rc))
+                end)
+                log(string.format('  flag-clear scheduled (deferred, 3s): %d photos across %d collection(s)',
+                    nEntries, nc))
             end
         end
 
