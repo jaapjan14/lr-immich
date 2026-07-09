@@ -25,7 +25,7 @@ local LOG_PATH = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.10.2] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.11.0] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -224,6 +224,28 @@ end
 -- Task #28: full-upload routing
 ----------------------------------------------------------------------------
 
+-- Build an unambiguous UTC ISO 8601 datetime string (e.g.
+-- "2026-07-07T19:00:00Z") from an LR "Cocoa" timestamp (seconds since
+-- 2001-01-01 UTC, what LrFileUtils/getRawMetadata('dateTimeOriginal')/
+-- LrDate.currentTime() all return). Immich's fileCreatedAt/fileModifiedAt
+-- require a full ISO 8601 datetime with a timezone designator; found via
+-- throwaway-instance testing 2026-07-07 that:
+--   1. LrDate.timeToIsoDate returns DATE ONLY (no time) — always wrong here.
+--   2. LrDate.timeToW3CDate's SDK docs promise an offset (e.g.
+--      "2007-10-06T12:54:39-07:00") but the actual observed output on this
+--      LR version was "2026-07-07T19:00:00.000" — milliseconds, NO offset,
+--      which fails Immich v3's stricter Zod validation (v2.7.5 silently
+--      accepted it). Rather than guess at that drifted/undocumented
+--      behavior, convert to a real Unix epoch via the documented
+--      LrDate.timeToPosixDate and format as UTC ourselves — unambiguous,
+--      no hidden-offset risk (getting this wrong silently shifts capture
+--      times, which is the exact class of corruption this plugin has been
+--      burned by before — see lr-immich-real-fix-needed memory).
+local function toIso8601Utc(t)
+    if not t then return nil end
+    return os.date('!%Y-%m-%dT%H:%M:%SZ', LrDate.timeToPosixDate(t))
+end
+
 -- Build the multipart body LR's HTTP layer wants for an Immich asset
 -- upload. Immich expects fields:
 --   * assetData       (binary file)
@@ -235,16 +257,17 @@ end
 --   * libraryId       (UUID, optional)
 local function buildMultipart(jpegPath, deviceId, libraryId, lrPhoto)
     local stat = LrFileUtils.fileAttributes(jpegPath)
-    local mtimeIso = LrDate.timeToIsoDate(stat and stat.fileModificationDate or LrDate.currentTime())
+    local mtimeIso = toIso8601Utc(stat and stat.fileModificationDate or LrDate.currentTime())
     local createdAt = mtimeIso
     if lrPhoto then
         local captureTime = lrPhoto:getRawMetadata('dateTimeOriginal')
         if captureTime then
-            createdAt = LrDate.timeToIsoDate(captureTime)
+            createdAt = toIso8601Utc(captureTime)
         end
     end
 
     local filename = LrPathUtils.leafName(jpegPath)
+    log('    [diag] fileCreatedAt=' .. tostring(createdAt) .. ' fileModifiedAt=' .. tostring(mtimeIso))
     local fields = {
         { name = 'deviceAssetId',  value = filename },
         { name = 'deviceId',       value = deviceId or 'lr-immich' },
@@ -527,12 +550,13 @@ local function replaceExisting(publishSettings, jpegPath, remoteId, lrPhoto)
 
     local filename = LrPathUtils.leafName(jpegPath)
     local stat = LrFileUtils.fileAttributes(jpegPath)
-    local mtimeIso = LrDate.timeToIsoDate(stat and stat.fileModificationDate or LrDate.currentTime())
+    -- see toIso8601Utc() above for why not LrDate.timeToIsoDate/timeToW3CDate directly
+    local mtimeIso = toIso8601Utc(stat and stat.fileModificationDate or LrDate.currentTime())
     local createdAt = mtimeIso
     if lrPhoto then
         local captureTime = lrPhoto:getRawMetadata('dateTimeOriginal')
         if captureTime then
-            createdAt = LrDate.timeToIsoDate(captureTime)
+            createdAt = toIso8601Utc(captureTime)
         end
     end
     local deviceId = publishSettings.immichDeviceId or 'lr-immich'
@@ -702,6 +726,94 @@ local function jsonString(s)
         :gsub('\r', '\\r')
         :gsub('\t', '\\t')
     return '"' .. s .. '"'
+end
+
+-- Detect the connected server's major version via GET /api/server/about
+-- (the same endpoint the plugin's "Test Connection" button already uses).
+-- Drives the REPLACE routing decision below: v3 removed PUT
+-- /assets/{id}/original outright, so a publish service pointed at a v3
+-- server needs the copy-based dance (replaceViaCopy); one still pointed
+-- at 2.x keeps using the original curl PUT /original path unchanged. This
+-- means the SAME plugin build safely serves an old and a new server at
+-- once (e.g. the real production service on 2.7.5 and a throwaway/test
+-- service on 3.x) without any manual toggle — added 2026-07-07 while
+-- validating the v3 rework against a throwaway instance, specifically so
+-- testing against v3 couldn't accidentally break the live 2.7.5 publish
+-- service if a real publish fired mid-test.
+-- Returns a number (e.g. 3) or nil if undetectable (missing config,
+-- transport failure, unparseable response) — callers must treat nil as
+-- "assume pre-v3" (the safe default, since that's today's proven path).
+local function getServerMajorVersion(publishSettings)
+    local url = normalizeUrl(publishSettings.immichBaseUrl)
+    local apiKey = getApiKey(publishSettings)
+    if url == '' or not apiKey or apiKey == '' then return nil end
+    local status, body = curlJson('GET', url .. '/api/server/about', apiKey, nil)
+    if status ~= 200 or not body then return nil end
+    local verStr = body:match('"version"%s*:%s*"v?(%d+)')
+    return verStr and tonumber(verStr) or nil
+end
+
+-- v3-compatible replace. v3 removed PUT /assets/{id}/original (asset.replace
+-- permission gone entirely) — its replacement is a 3-step dance:
+--   1. POST /assets — upload the re-rendered JPEG as a brand-new asset.
+--   2. PUT /assets/copy {sourceId=old, targetId=new} — carries over
+--      albums/favorite/sharedLinks/sidecar/stack, and tags (no separate
+--      toggle — the endpoint always copies them). VERIFIED live against a
+--      throwaway v3.0.1 instance 2026-07-07: defaults cover everything,
+--      AND it does NOT clobber the new asset's own freshly-extracted tags
+--      when they differ from the old asset's (e.g. a keyword removed in
+--      this edit stays removed — copyAsset isn't a blind union once the
+--      target already has its own tag state). No special-casing needed
+--      here for that.
+--   3. DELETE /assets {ids:[old], force:true} — trash the old asset.
+--      VERIFIED live: force:true only SOFT-deletes on v3 (differs from
+--      2.7.x's immediate hard-delete) — the old asset stops appearing in
+--      albums/search either way, so this is fine as a fire-and-forget
+--      best-effort step; actual space reclaim happens via periodic
+--      POST /trash/empty, not inline here.
+-- Returns (newId, nil) on success or (nil, err) on failure. Unlike the old
+-- replaceExisting, there's no shadow id to return — v3's copy response is
+-- a bare 204, nothing to parse.
+local function replaceViaCopy(publishSettings, jpegPath, oldRemoteId, lrPhoto)
+    local url = normalizeUrl(publishSettings.immichBaseUrl)
+    local apiKey = getApiKey(publishSettings)
+    if url == '' or not apiKey or apiKey == '' then
+        return nil, 'Immich URL or API key not configured.'
+    end
+
+    -- Step 1: upload the re-rendered JPEG as a new asset (reuses the same
+    -- uploadNew() the UPLOAD-NEW path already uses — same field-building,
+    -- same date-format fix).
+    local newId, uerr = uploadNew(publishSettings, jpegPath, lrPhoto)
+    if not newId then
+        return nil, 'replaceViaCopy: upload step failed: ' .. tostring(uerr)
+    end
+
+    -- Step 2: copy the old asset's metadata onto the new one.
+    local copyBody = '{"sourceId":' .. jsonString(oldRemoteId) .. ',"targetId":' .. jsonString(newId) .. '}'
+    local copyStatus, copyResp = curlJson('PUT', url .. '/api/assets/copy', apiKey, copyBody)
+    if copyStatus ~= 204 then
+        -- newId is live but may be missing album/favorite/tag carryover.
+        -- Do NOT delete oldId in this case — a stray duplicate is
+        -- recoverable, silently losing album/favorite membership isn't.
+        -- Surface loudly so this doesn't get swallowed as a normal failure.
+        return nil, string.format(
+            'replaceViaCopy: copyAsset FAILED (old=%s new=%s) HTTP %s: %s — new asset is live but old was NOT deleted, needs manual reconciliation',
+            oldRemoteId, newId, tostring(copyStatus), tostring(copyResp))
+    end
+
+    -- Step 3: trash the old asset. Only after the copy succeeded.
+    local delBody = '{"ids":[' .. jsonString(oldRemoteId) .. '],"force":true}'
+    local delStatus, delResp = curlJson('DELETE', url .. '/api/assets', apiKey, delBody)
+    if delStatus ~= 200 and delStatus ~= 204 then
+        -- New asset already has everything from the copy; old just didn't
+        -- get trashed. Not data-lossy — log and move on rather than fail
+        -- the whole publish over a cleanup step.
+        log(string.format('    ⚠ replaceViaCopy: delete-old failed (old=%s) HTTP %s: %s — new asset %s is fine, old needs manual trash',
+            oldRemoteId, tostring(delStatus), tostring(delResp), newId))
+    end
+
+    return newId, nil
 end
 
 -- Fetch ALL tags in the user's Immich account. Returns nameToId map.
@@ -1018,6 +1130,14 @@ function provider.processRenderedPhotos(functionContext, exportContext)
         end
     end
 
+    -- Detect server major version once per run — drives REPLACE routing
+    -- below (v3 removed PUT /original; see getServerMajorVersion/
+    -- replaceViaCopy). nil (undetectable) is treated as pre-v3, the safe
+    -- default matching today's proven behavior.
+    local serverMajor = getServerMajorVersion(publishSettings)
+    log('  server version detected: ' .. tostring(serverMajor) ..
+        (serverMajor and serverMajor >= 3 and ' — using v3 copy-based replace' or ' — using legacy PUT /original replace'))
+
     -- Per-photo tag-sync wrapper. v0.6.0: every successful publish path
     -- (metadata-only, replace, upload-new) calls this to mirror LR
     -- keywords → Immich tags. Tag-sync failure logs but does NOT abort
@@ -1221,6 +1341,7 @@ function provider.processRenderedPhotos(functionContext, exportContext)
                     cnUpload = cnUpload + 1
                     return true
                 else
+                    log('    ✗ upload failed: ' .. tostring(uerr))
                     rendition:uploadFailed(uerr)
                     cnFail = cnFail + 1
                     return false
@@ -1239,28 +1360,56 @@ function provider.processRenderedPhotos(functionContext, exportContext)
                 -- from routing: if LR flagged it for republish, the bytes changed,
                 -- so re-upload. (currentSig/storedSig still computed above; only
                 -- used now to refresh the stored signature for bookkeeping.)
-                log('    → REPLACE path (curl PUT to /api/assets/' .. remoteId .. '/original)')
-                local ok, err, shadowId = replaceExisting(publishSettings, jpegPath, remoteId, photo)
-                if ok then
-                    log('    ✓ replace succeeded, recording remoteId+url')
-                    deleteShadow(publishSettings, shadowId)  -- v0.10.1: purge the trashed copy
-                    pushTitleToDarkroom(publishSettings, remoteId, photo)
-                    rendition:recordPublishedPhotoId(remoteId)
-                    rendition:recordPublishedPhotoUrl(baseUrl .. '/photos/' .. remoteId)
-                    if photoId then
-                        clearedPhotoIds[#clearedPhotoIds + 1] = photoId
-                        setSignature(photoId, currentSig)
-                        sigsSetCount = sigsSetCount + 1
+                if serverMajor and serverMajor >= 3 then
+                    -- v3 REPLACE: PUT /assets/{id}/original is gone — upload
+                    -- new + copyAsset + delete-old (replaceViaCopy). The
+                    -- resulting UUID CHANGES (unlike the legacy path below,
+                    -- which preserves it) — record the NEW id, not remoteId.
+                    log('    → REPLACE path (v3 copy-based: upload-new + copyAsset + delete-old, old=' .. remoteId .. ')')
+                    local newId, err = replaceViaCopy(publishSettings, jpegPath, remoteId, photo)
+                    if newId then
+                        log('    ✓ replace-via-copy succeeded: old=' .. remoteId .. ' new=' .. newId)
+                        pushTitleToDarkroom(publishSettings, newId, photo)
+                        rendition:recordPublishedPhotoId(newId)
+                        rendition:recordPublishedPhotoUrl(baseUrl .. '/photos/' .. newId)
+                        if photoId then
+                            clearedPhotoIds[#clearedPhotoIds + 1] = photoId
+                            setSignature(photoId, currentSig)
+                            sigsSetCount = sigsSetCount + 1
+                        end
+                        cnReplace = cnReplace + 1
+                    elseif remoteGone(remoteId) then
+                        log('    ↻ replace target ' .. remoteId .. ' is gone — self-healing to UPLOAD-NEW')
+                        doUploadNew('remote asset deleted server-side; re-uploading')
+                    else
+                        log('    ✗ replace-via-copy failed: ' .. tostring(err))
+                        rendition:uploadFailed(err)
+                        cnFail = cnFail + 1
                     end
-                    cnReplace = cnReplace + 1
-                elseif remoteGone(remoteId) then
-                    -- v0.9.3: remote asset was deleted — self-heal to a fresh upload.
-                    log('    ↻ replace target ' .. remoteId .. ' is gone — self-healing to UPLOAD-NEW')
-                    doUploadNew('remote asset deleted server-side; re-uploading')
                 else
-                    log('    ✗ replace failed: ' .. tostring(err))
-                    rendition:uploadFailed(err)
-                    cnFail = cnFail + 1
+                    log('    → REPLACE path (curl PUT to /api/assets/' .. remoteId .. '/original)')
+                    local ok, err, shadowId = replaceExisting(publishSettings, jpegPath, remoteId, photo)
+                    if ok then
+                        log('    ✓ replace succeeded, recording remoteId+url')
+                        deleteShadow(publishSettings, shadowId)  -- v0.10.1: purge the trashed copy
+                        pushTitleToDarkroom(publishSettings, remoteId, photo)
+                        rendition:recordPublishedPhotoId(remoteId)
+                        rendition:recordPublishedPhotoUrl(baseUrl .. '/photos/' .. remoteId)
+                        if photoId then
+                            clearedPhotoIds[#clearedPhotoIds + 1] = photoId
+                            setSignature(photoId, currentSig)
+                            sigsSetCount = sigsSetCount + 1
+                        end
+                        cnReplace = cnReplace + 1
+                    elseif remoteGone(remoteId) then
+                        -- v0.9.3: remote asset was deleted — self-heal to a fresh upload.
+                        log('    ↻ replace target ' .. remoteId .. ' is gone — self-healing to UPLOAD-NEW')
+                        doUploadNew('remote asset deleted server-side; re-uploading')
+                    else
+                        log('    ✗ replace failed: ' .. tostring(err))
+                        rendition:uploadFailed(err)
+                        cnFail = cnFail + 1
+                    end
                 end
             else
                 -- UPLOAD-NEW PATH — first time this photo is sent to Immich.

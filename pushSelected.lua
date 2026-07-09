@@ -48,7 +48,7 @@ local LOG_PATH  = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.10.2] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.11.0] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -431,13 +431,23 @@ end
 -- metadata (date/caption/GPS/keywords) — instead of the old metadata-only
 -- PATCH + /api/tags sync, which each queued a SidecarWrite that wrote a bad
 -- .xmp, corrupted dates to midnight, and dropped tags.
+-- See publishServiceProvider.lua's toIso8601Utc for why: LrDate.timeToIsoDate
+-- is date-only, and LrDate.timeToW3CDate's actual output on this LR version
+-- omits the timezone designator its own docs promise (milliseconds instead) —
+-- both fail Immich v3's stricter datetime validation. Convert via the
+-- documented timeToPosixDate instead, format UTC ourselves, unambiguous.
+local function toIso8601Utc(t)
+    if not t then return nil end
+    return os.date('!%Y-%m-%dT%H:%M:%SZ', LrDate.timeToPosixDate(t))
+end
+
 local function buildMultipart(jpegPath, deviceId, libraryId, lrPhoto)
     local stat = LrFileUtils.fileAttributes(jpegPath)
-    local mtimeIso = LrDate.timeToIsoDate(stat and stat.fileModificationDate or LrDate.currentTime())
+    local mtimeIso = toIso8601Utc(stat and stat.fileModificationDate or LrDate.currentTime())
     local createdAt = mtimeIso
     if lrPhoto then
         local captureTime = lrPhoto:getRawMetadata('dateTimeOriginal')
-        if captureTime then createdAt = LrDate.timeToIsoDate(captureTime) end
+        if captureTime then createdAt = toIso8601Utc(captureTime) end
     end
     local filename = LrPathUtils.leafName(jpegPath)
     local fields = {
@@ -479,11 +489,11 @@ end
 local function replaceAsset(url, apiKey, deviceId, jpegPath, remoteId, lrPhoto)
     local filename = LrPathUtils.leafName(jpegPath)
     local stat = LrFileUtils.fileAttributes(jpegPath)
-    local mtimeIso = LrDate.timeToIsoDate(stat and stat.fileModificationDate or LrDate.currentTime())
+    local mtimeIso = toIso8601Utc(stat and stat.fileModificationDate or LrDate.currentTime())
     local createdAt = mtimeIso
     if lrPhoto then
         local captureTime = lrPhoto:getRawMetadata('dateTimeOriginal')
-        if captureTime then createdAt = LrDate.timeToIsoDate(captureTime) end
+        if captureTime then createdAt = toIso8601Utc(captureTime) end
     end
     deviceId = deviceId or 'lr-immich'
     local logPath = LrPathUtils.standardizePath('/tmp/lr-immich-curl.log')
@@ -543,6 +553,43 @@ local function deleteShadow(url, apiKey, shadowId)
     end
 end
 
+-- Mirrors publishServiceProvider.lua's getServerMajorVersion — see that
+-- file for the full rationale. nil (undetectable) means treat as pre-v3.
+local function getServerMajorVersion(url, apiKey)
+    if url == '' or not apiKey or apiKey == '' then return nil end
+    local status, body = curlJson('GET', url .. '/api/server/about', apiKey, nil)
+    if status ~= 200 or not body then return nil end
+    local verStr = body:match('"version"%s*:%s*"v?(%d+)')
+    return verStr and tonumber(verStr) or nil
+end
+
+-- Mirrors publishServiceProvider.lua's replaceViaCopy (see that file for
+-- the full rationale + verification notes). Same 3-step dance: upload-new,
+-- PUT /assets/copy, delete-old. Returns (newId, nil) or (nil, err).
+local function replaceViaCopy(url, apiKey, deviceId, libraryId, jpegPath, oldRemoteId, lrPhoto)
+    local newId, uerr = uploadNewAsset(url, apiKey, deviceId, libraryId, jpegPath, lrPhoto)
+    if not newId then
+        return nil, 'replaceViaCopy: upload step failed: ' .. tostring(uerr)
+    end
+
+    local copyBody = '{"sourceId":' .. jsonString(oldRemoteId) .. ',"targetId":' .. jsonString(newId) .. '}'
+    local copyStatus, copyResp = curlJson('PUT', url .. '/api/assets/copy', apiKey, copyBody)
+    if copyStatus ~= 204 then
+        return nil, string.format(
+            'replaceViaCopy: copyAsset FAILED (old=%s new=%s) HTTP %s: %s — new asset is live but old was NOT deleted, needs manual reconciliation',
+            oldRemoteId, newId, tostring(copyStatus), tostring(copyResp))
+    end
+
+    local delBody = '{"ids":[' .. jsonString(oldRemoteId) .. '],"force":true}'
+    local delStatus, delResp = curlJson('DELETE', url .. '/api/assets', apiKey, delBody)
+    if delStatus ~= 200 and delStatus ~= 204 then
+        log(string.format('    ⚠ replaceViaCopy: delete-old failed (old=%s) HTTP %s: %s — new asset %s is fine, old needs manual trash',
+            oldRemoteId, tostring(delStatus), tostring(delResp), newId))
+    end
+
+    return newId, nil
+end
+
 local function pushSelected()
     LrFunctionContext.callWithContext('pushSelected', function(context)
         local catalog = LrApplication.activeCatalog()
@@ -561,36 +608,49 @@ local function pushSelected()
                 'No Immich publish service configured.', 'critical')
             return
         end
-        local service = services[1]
-        local props = service:getPublishSettings()
-        local url = normalizeUrl(props.immichBaseUrl)
-        local apiKey = LrPasswords.retrieve(passwordKeyFor(url))
-        if url == '' or not apiKey or apiKey == '' then
-            LrDialogs.message('Push to Immich',
-                'Immich URL or API key not configured.', 'critical')
-            return
-        end
 
-        -- photoId → {remoteId, collectionId} via the service's child
-        -- publish-collections (top-level only — collection-sets not recursed).
+        -- photoId → {remoteId, collectionId, service, props, url, apiKey,
+        -- deviceId, libraryId} across ALL lr-immich publish services, not
+        -- just the first one. FIXED 2026-07-08: this used to hardcode
+        -- services[1], which silently checked only ONE service — if a
+        -- selected photo was published under a DIFFERENT lr-immich service
+        -- (e.g. a throwaway/test service alongside the real production
+        -- one), it was misreported as "not yet published" even though it
+        -- was. Each service can point at a different server with different
+        -- credentials/export settings, so each entry carries its own.
+        -- First service/collection to claim a photoId wins (same tie-break
+        -- the single-service code already used within one service).
         local entryByPhotoId = {}
         local lookupCount = 0
-        for _, coll in ipairs(service:getChildCollections() or {}) do
-            local hasGetPP = (type(coll.getPublishedPhotos) == 'function')
-            if hasGetPP then
-                local pp = coll:getPublishedPhotos() or {}
-                local cid = coll.localIdentifier
-                for _, p in ipairs(pp) do
-                    local lp = p:getPhoto()
-                    local rid = p:getRemoteId()
-                    if lp and rid and not entryByPhotoId[lp.localIdentifier] then
-                        entryByPhotoId[lp.localIdentifier] = { remoteId = rid, collectionId = cid }
-                        lookupCount = lookupCount + 1
+        for _, svc in ipairs(services) do
+            local svcProps = svc:getPublishSettings()
+            local svcUrl = normalizeUrl(svcProps.immichBaseUrl)
+            local svcApiKey = LrPasswords.retrieve(passwordKeyFor(svcUrl))
+            if svcUrl ~= '' and svcApiKey and svcApiKey ~= '' then
+                for _, coll in ipairs(svc:getChildCollections() or {}) do
+                    local hasGetPP = (type(coll.getPublishedPhotos) == 'function')
+                    if hasGetPP then
+                        local pp = coll:getPublishedPhotos() or {}
+                        local cid = coll.localIdentifier
+                        for _, p in ipairs(pp) do
+                            local lp = p:getPhoto()
+                            local rid = p:getRemoteId()
+                            if lp and rid and not entryByPhotoId[lp.localIdentifier] then
+                                entryByPhotoId[lp.localIdentifier] = {
+                                    remoteId = rid, collectionId = cid,
+                                    service = svc, props = svcProps,
+                                    url = svcUrl, apiKey = svcApiKey,
+                                    deviceId = svcProps.immichDeviceId,
+                                    libraryId = svcProps.immichLibraryId,
+                                }
+                                lookupCount = lookupCount + 1
+                            end
+                        end
                     end
                 end
             end
         end
-        log(string.format('  built lookup of %d published photos across service collections', lookupCount))
+        log(string.format('  built lookup of %d published photos across %d service(s)', lookupCount, #services))
 
         -- v0.10.0 UPLOAD-ONLY: only photos already published to Immich (have a
         -- remoteId) get re-rendered + re-uploaded here. Unpublished ones are
@@ -619,8 +679,21 @@ local function pushSelected()
             return
         end
 
-        local deviceId  = props.immichDeviceId
-        local libraryId = props.immichLibraryId
+        -- Group by owning service — export settings (JPEG quality/size/etc.)
+        -- and server credentials are per-service, so each group needs its
+        -- own LrExportSession and its own server-version detection. Keyed
+        -- by the service object itself (valid as a Lua table key; avoids
+        -- depending on an unconfirmed .localIdentifier on service objects).
+        local groups, groupOrder = {}, {}
+        for _, photo in ipairs(toRender) do
+            local entry = entryByPhotoId[photo.localIdentifier]
+            local svc = entry.service
+            if not groups[svc] then
+                groups[svc] = { entry = entry, photos = {} }
+                groupOrder[#groupOrder + 1] = svc
+            end
+            table.insert(groups[svc].photos, photo)
+        end
 
         local progress = LrProgressScope {
             title = string.format('Re-publishing %d photo%s to Immich',
@@ -628,61 +701,119 @@ local function pushSelected()
             functionContext = context,
         }
 
-        -- Re-render the selected photos through the SAME export settings as the
-        -- publish service, then re-upload the bytes via REPLACE (preserves the
-        -- Immich UUID). Immich extracts the embedded metadata (date/caption/GPS/
+        -- Re-render the selected photos through the SAME export settings as
+        -- their OWNING publish service, then re-upload the bytes via
+        -- REPLACE. Immich extracts the embedded metadata (date/caption/GPS/
         -- keywords) on upload with ZERO sidecar writes. This is what makes
         -- "Push Selected" honor develop changes too (the old path skipped them).
-        local exportSession = LrExportSession {
-            photosToExport = toRender,
-            exportSettings = props,
-        }
+        local doneCount = 0
+        for _, svc in ipairs(groupOrder) do
+            local group = groups[svc]
+            local gUrl, gApiKey = group.entry.url, group.entry.apiKey
+            local gDeviceId, gLibraryId = group.entry.deviceId, group.entry.libraryId
 
-        local idx = 0
-        for _, rendition in exportSession:renditions() do
-            if progress:isCanceled() then break end
-            idx = idx + 1
-            progress:setPortionComplete(idx - 1, #toRender)
+            -- Detect server major version once per service group — see
+            -- publishServiceProvider.lua's getServerMajorVersion for full
+            -- rationale. nil (undetectable) is treated as pre-v3.
+            local serverMajor = getServerMajorVersion(gUrl, gApiKey)
+            log(string.format('  [%s] server version detected: %s%s', gUrl, tostring(serverMajor),
+                serverMajor and serverMajor >= 3 and ' — using v3 copy-based replace' or ' — using legacy PUT /original replace'))
 
-            local success, pathOrMsg = rendition:waitForRender()
-            local photo    = rendition.photo
-            local pid      = photo and photo.localIdentifier
-            local entry    = pid and entryByPhotoId[pid]
-            local fileName = photo and photo:getFormattedMetadata('fileName') or '?'
+            local exportSession = LrExportSession {
+                photosToExport = group.photos,
+                exportSettings = group.entry.props,
+            }
 
-            if not success then
-                log(string.format('  %s: render FAILED: %s', fileName, tostring(pathOrMsg)))
-                stats.failed = stats.failed + 1
-            elseif entry then
-                log(string.format('  %s: REPLACE → PUT /api/assets/%s/original', fileName, entry.remoteId))
-                local ok, err, shadowId = replaceAsset(url, apiKey, deviceId, pathOrMsg, entry.remoteId, photo)
-                if ok then
-                    log('    ✓ re-uploaded (Immich will re-extract embedded metadata)')
-                    deleteShadow(url, apiKey, shadowId)  -- v0.10.1: purge the trashed copy
-                    stats.replaced = stats.replaced + 1
-                    clearedEntries[#clearedEntries + 1] = {
-                        photoId = pid, collectionId = entry.collectionId,
-                    }
-                else
-                    log('    ✗ replace failed: ' .. tostring(err))
+            for _, rendition in exportSession:renditions() do
+                if progress:isCanceled() then break end
+                doneCount = doneCount + 1
+                progress:setPortionComplete(doneCount - 1, #toRender)
+
+                local success, pathOrMsg = rendition:waitForRender()
+                local photo    = rendition.photo
+                local pid      = photo and photo.localIdentifier
+                local entry    = pid and entryByPhotoId[pid]
+                local fileName = photo and photo:getFormattedMetadata('fileName') or '?'
+
+                if not success then
+                    log(string.format('  %s: render FAILED: %s', fileName, tostring(pathOrMsg)))
                     stats.failed = stats.failed + 1
+                elseif entry then
+                    if serverMajor and serverMajor >= 3 then
+                        -- v3: PUT /assets/{id}/original is gone — upload-new +
+                        -- copyAsset + delete-old (replaceViaCopy). The UUID
+                        -- CHANGES, so the catalog's remoteId needs an explicit
+                        -- rewrite below (this file has no rendition:recordPublishedPhotoId
+                        -- equivalent — see the batched-SQL section).
+                        log(string.format('  %s: REPLACE (v3 copy-based, old=%s)', fileName, entry.remoteId))
+                        local newId, err = replaceViaCopy(gUrl, gApiKey, gDeviceId, gLibraryId, pathOrMsg, entry.remoteId, photo)
+                        if newId then
+                            log('    ✓ replace-via-copy succeeded: new=' .. newId)
+                            stats.replaced = stats.replaced + 1
+                            clearedEntries[#clearedEntries + 1] = {
+                                photoId = pid, collectionId = entry.collectionId,
+                                newRemoteId = newId, newUrl = gUrl .. '/photos/' .. newId,
+                            }
+                        else
+                            log('    ✗ replace-via-copy failed: ' .. tostring(err))
+                            stats.failed = stats.failed + 1
+                        end
+                    else
+                        log(string.format('  %s: REPLACE → PUT /api/assets/%s/original', fileName, entry.remoteId))
+                        local ok, err, shadowId = replaceAsset(gUrl, gApiKey, gDeviceId, pathOrMsg, entry.remoteId, photo)
+                        if ok then
+                            log('    ✓ re-uploaded (Immich will re-extract embedded metadata)')
+                            deleteShadow(gUrl, gApiKey, shadowId)  -- v0.10.1: purge the trashed copy
+                            stats.replaced = stats.replaced + 1
+                            clearedEntries[#clearedEntries + 1] = {
+                                photoId = pid, collectionId = entry.collectionId,
+                            }
+                        else
+                            log('    ✗ replace failed: ' .. tostring(err))
+                            stats.failed = stats.failed + 1
+                        end
+                    end
                 end
-            end
 
-            progress:setPortionComplete(idx, #toRender)
+                progress:setPortionComplete(doneCount, #toRender)
+            end
         end
 
-        -- Batched flag-clear (one sqlite3 invocation, grouped by collection).
+        -- Batched flag-clear (one sqlite3 invocation, grouped by collection),
+        -- PLUS per-photo remoteId/url rewrites for any v3 copy-based replaces.
         -- v0.10.2: DEFERRED via async task — see publishServiceProvider.lua.
         -- Running the sqlite3 COMMIT synchronously here advanced the catalog
         -- WAL while LR held a read-snapshot, poisoning it → LR writes failed
         -- with SQLITE_BUSY_SNAPSHOT (error 517, "database is locked"). The 3s
         -- sleep lets LR settle so our write lands after LR's, not inside it.
+        --
+        -- The remoteId rewrite (added for v3 support, 2026-07-08) is an
+        -- UPDATE to a row LR itself created via a normal publish — NOT a raw
+        -- INSERT of a fabricated row, which is what corrupted the catalog on
+        -- 2026-05-26 (see lr-catalog-no-hand-edit-publish-rows memory). Same
+        -- risk class as the photoNeedsUpdating flag-clear this file has done
+        -- safely since v0.6.1, just a different column. Scoped by
+        -- collection+photo, same as the flag-clear, so it can only ever
+        -- touch a row this exact publish run just replaced.
         if #clearedEntries > 0 then
             local catalogPath = catalog:getPath()
             if catalogPath then
-                local byColl = {}
+                -- SQL string-literal escape (doubled single quotes) — distinct
+                -- from shellEscape, which is for shell-arg quoting. remoteId
+                -- is a server-issued UUID and url is our own construction, so
+                -- neither should ever contain a quote, but embed defensively.
+                local function sqlString(s)
+                    return "'" .. tostring(s):gsub("'", "''") .. "'"
+                end
+
+                local legacy, remapped = {}, {}
                 for _, e in ipairs(clearedEntries) do
+                    if e.newRemoteId then remapped[#remapped + 1] = e
+                    else legacy[#legacy + 1] = e end
+                end
+
+                local byColl = {}
+                for _, e in ipairs(legacy) do
                     byColl[e.collectionId] = byColl[e.collectionId] or {}
                     table.insert(byColl[e.collectionId], e.photoId)
                 end
@@ -692,6 +823,12 @@ local function pushSelected()
                         ' UPDATE AgRemotePhoto SET photoNeedsUpdating = 0' ..
                         ' WHERE collection = %d AND photo IN (%s);',
                         cid, table.concat(pids, ','))
+                end
+                for _, e in ipairs(remapped) do
+                    sqlParts[#sqlParts + 1] = string.format(
+                        ' UPDATE AgRemotePhoto SET remoteId = %s, url = %s, photoNeedsUpdating = 0' ..
+                        ' WHERE collection = %d AND photo = %d;',
+                        sqlString(e.newRemoteId), sqlString(e.newUrl), e.collectionId, e.photoId)
                 end
                 sqlParts[#sqlParts + 1] = ' COMMIT;'
 
@@ -705,11 +842,11 @@ local function pushSelected()
                 LrTasks.startAsyncTask(function()
                     LrTasks.sleep(3)  -- let LR commit + go idle before we write
                     local rc = execResilient(cmd, 'flag-clear-deferred')
-                    log(string.format('  deferred flag-clear: %d photos across %d collection(s), rc=%d',
-                        nEntries, nc, rc))
+                    log(string.format('  deferred flag-clear: %d photo(s) across %d collection(s), %d remoteId remap(s), rc=%d',
+                        #legacy, nc, #remapped, rc))
                 end)
-                log(string.format('  flag-clear scheduled (deferred, 3s): %d photos across %d collection(s)',
-                    nEntries, nc))
+                log(string.format('  flag-clear/remap scheduled (deferred, 3s): %d legacy across %d collection(s), %d remapped',
+                    #legacy, nc, #remapped))
             end
         end
 

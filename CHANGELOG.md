@@ -1,5 +1,76 @@
 # lr-immich changelog
 
+## 0.11.0 — 2026-07-08 — Immich v3 support (copy-based REPLACE) + a real date-format bug fix
+
+Immich v3 removes `PUT /assets/{id}/original` (the `asset.replace` permission
+is gone entirely) — the endpoint this plugin's REPLACE path has relied on
+since day one. Built, and verified end-to-end against a disposable local
+Immich v3.0.1 test instance (never touched production), a v3-compatible
+replacement for both publish entry points. Production stays on 2.7.5 for now
+— this release is forward-compatible, not a forced migration.
+
+**Server auto-detection.** New `getServerMajorVersion()` (one
+`GET /server/about` call per publish run) decides routing: a server
+reporting v3+ uses the new copy-based dance below; anything older keeps
+using the original curl `PUT /original` path, completely unchanged. This
+means a single plugin build safely serves an old (2.7.x) publish service and
+a v3 one at the same time, with zero manual toggle — confirmed in practice
+running a real production 2.7.5 service alongside a v3 test service in the
+same catalog throughout development.
+
+**New REPLACE path for v3 (`replaceViaCopy`).** Three steps, replacing the
+single `PUT /original` call:
+1. `POST /assets` — upload the re-rendered JPEG as a brand-new asset (same
+   upload helper the UPLOAD-NEW path already used).
+2. `PUT /assets/copy {sourceId: old, targetId: new}` — Immich's v3 asset-copy
+   endpoint. Verified live: copies albums, favorites, shared links, sidecar,
+   and stack by default, and — the case that actually matters — does NOT
+   clobber the new asset's own freshly-extracted tags when they differ from
+   the old asset's (e.g. a keyword removed in this edit stays removed; the
+   copy isn't a blind union once the target already carries its own tag
+   state).
+3. `DELETE /assets {ids:[old], force:true}` — trash the old asset. Treated
+   as fire-and-forget past the first response; v3's delete semantics differ
+   subtly from 2.7.x here but the plugin doesn't depend on the difference
+   (see code comments).
+
+The resulting asset UUID **changes** on every v3 replace (unlike the old
+path, which preserved it) — external references need to follow the new id:
+- `publishServiceProvider.lua`: `rendition:recordPublishedPhotoId(newId)`
+  (SDK-native — verified this cleanly repoints the existing catalog row,
+  does not duplicate it).
+- `pushSelected.lua`: no SDK equivalent exists for its ad-hoc export
+  session, so it now does a direct `UPDATE AgRemotePhoto SET remoteId=?,
+  url=?, photoNeedsUpdating=0 WHERE collection=? AND photo=?` per remapped
+  photo, folded into the same deferred (async, post-commit) SQL batch the
+  flag-clear has used safely since v0.10.2 — same risk class (UPDATE to a
+  row LR itself created), not a raw-INSERT hazard.
+
+**Bug fix, independent of v3 (would have blocked it outright regardless):**
+`buildMultipart()` in both files built `fileCreatedAt`/`fileModifiedAt` from
+`LrDate.timeToIsoDate()`, which returns **date only, no time** (e.g.
+`"2026-07-07"`). v2.7.5's looser validation silently accepted this; v3's
+stricter (Zod-based) validation rejects it outright. New `toIso8601Utc()`
+helper in both files builds a correct, unambiguous UTC datetime via the
+documented `LrDate.timeToPosixDate()` + `os.date()`, sidestepping an
+observed discrepancy between `LrDate.timeToW3CDate()`'s documented output
+and its actual behavior on this LR install.
+
+**Bug fix, `pushSelected.lua`, found while testing the above:** the
+photo→remoteId lookup hardcoded `catalog:getPublishServices(PLUGIN_ID)[1]`
+— silently using only the FIRST lr-immich publish service, regardless of
+selection. Harmless with one service (the only configuration this had ever
+been tested under); broke as soon as a second one existed, misreporting an
+already-published photo as unpublished. Fixed: the lookup now walks every
+lr-immich service, and the render loop groups selected photos by their
+actual owning service (each with its own credentials/export settings/
+server-version detection) instead of assuming one global context.
+
+- `publishServiceProvider.lua`: `getServerMajorVersion`, `replaceViaCopy`,
+  `toIso8601Utc` added; REPLACE branch now version-routed.
+- `pushSelected.lua`: same three additions, plus the multi-service lookup
+  fix and the per-photo `remoteId`/`url` SQL remap.
+
 ## 0.10.2 — 2026-07-03 — defer the post-publish flag-clear (fixes 517 "database is locked")
 
 Publishing (any REPLACE, i.e. any re-publish) intermittently popped LrC
