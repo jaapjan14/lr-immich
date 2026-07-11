@@ -25,7 +25,7 @@ local LOG_PATH = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.1] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.2] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -1123,6 +1123,25 @@ local function pushUuidRemapToDarkroom(publishSettings, oldId, newId)
     end
 end
 
+-- Drop Darkroom's in-memory full-sweep timeline cache once per publish run
+-- (not per-photo — this is a single global bust, not asset-scoped). Without
+-- this, a just-uploaded/just-replaced photo can sit outside Upload Date /
+-- Last Edited's correct sort position for up to UPLOAD_SWEEP_TTL_MS (5min)
+-- server-side. Best-effort, mirrors pushTitleToDarkroom/pushUuidRemapToDarkroom.
+local function pushCacheBustToDarkroom(publishSettings)
+    local drUrl = normalizeUrl(publishSettings.darkroomBaseUrl)
+    if drUrl == '' then return end
+    local apiKey = getApiKey(publishSettings)
+    if not apiKey or apiKey == '' then return end
+    local status, resp = curlJson('POST', drUrl .. '/api/lr-cache-bust', apiKey, '{}')
+    if status == 200 or status == 204 then
+        log('  ✓ darkroom cache-bust push')
+    else
+        log(string.format('  ⚠ darkroom cache-bust push failed (best-effort): status=%d body=%s',
+            status or 0, tostring(resp)))
+    end
+end
+
 -- PATCH-style metadata-only update (Immich's PUT /api/assets/{id}). Pushes
 -- caption/GPS/dateCreated to the existing asset without touching the bytes.
 -- No trashed-shadow side effect (the shadow trick is /original-only).
@@ -1554,6 +1573,10 @@ function provider.processRenderedPhotos(functionContext, exportContext)
         else
             log('  signatures sidecar write FAILED (see preceding error)')
         end
+    end
+
+    if cnUpload > 0 or cnReplace > 0 then
+        pushCacheBustToDarkroom(publishSettings)
     end
 
     progressScope:done()

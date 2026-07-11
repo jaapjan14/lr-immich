@@ -1,5 +1,26 @@
 # lr-immich changelog
 
+## 0.12.2 — 2026-07-11 — bust Darkroom's full-sweep cache after every publish
+
+Found live while testing 0.12.1: both the "Last Edited" sort and the
+`immich-restore-created-at.py` restore script were correct at the database
+level, but Darkroom Log's `/api/immich/recent` (Upload Date / Last Edited,
+full-sweep mode) caches its entire timeline sweep for 5 minutes
+(`UPLOAD_SWEEP_TTL_MS`) to avoid re-fetching thousands of assets on every
+request. A photo published (or a `createdAt` restored) inside that window
+didn't show up in the right sort position until the cache aged out.
+
+New Darkroom Log endpoint (v1.5.83): `POST /api/lr-cache-bust`, same
+best-effort auth pattern as `/api/lr-title`/`/api/lr-uuid-remap` — just
+drops the in-memory cache so the next full-sweep request re-fetches fresh.
+
+Both plugin files now call it once per publish run (not per-photo) right
+after the render loop, only when at least one photo was actually uploaded
+or replaced: `publishServiceProvider.lua`'s `pushCacheBustToDarkroom()`
+fires once after the whole batch; `pushSelected.lua`'s fires once per
+service group (it can publish to multiple servers/Darkroom instances in
+one run), only if that group actually replaced something.
+
 ## 0.12.1 — 2026-07-11 — capture original createdAt before it's lost
 
 v3's copy-based replace inserts a genuinely new asset row, which resets

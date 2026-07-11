@@ -50,7 +50,7 @@ local LOG_PATH  = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.1] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.2] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -606,6 +606,24 @@ local function pushUuidRemapToDarkroom(darkroomUrl, apiKey, oldId, newId)
     end
 end
 
+-- Mirrors publishServiceProvider.lua's pushCacheBustToDarkroom. Called once
+-- per service group after its rendition loop, not per-photo — see that
+-- file for the full rationale (Darkroom's 5min full-sweep timeline cache
+-- otherwise leaves a just-replaced photo out of Upload Date/Last Edited's
+-- correct sort position until the TTL lapses).
+local function pushCacheBustToDarkroom(darkroomUrl, apiKey)
+    local drUrl = normalizeUrl(darkroomUrl)
+    if drUrl == '' then return end
+    if not apiKey or apiKey == '' then return end
+    local status, resp = curlJson('POST', drUrl .. '/api/lr-cache-bust', apiKey, '{}')
+    if status == 200 or status == 204 then
+        log('  ✓ darkroom cache-bust push')
+    else
+        log(string.format('  ⚠ darkroom cache-bust push failed (best-effort): status=%d body=%s',
+            status or 0, tostring(resp)))
+    end
+end
+
 -- Mirrors publishServiceProvider.lua's replaceViaCopy (see that file for
 -- the full rationale + verification notes). Same 3-step dance: upload-new,
 -- PUT /assets/copy, delete-old. Returns (newId, nil) or (nil, err).
@@ -766,6 +784,7 @@ local function pushSelected()
             local group = groups[svc]
             local gUrl, gApiKey = group.entry.url, group.entry.apiKey
             local gDeviceId, gLibraryId = group.entry.deviceId, group.entry.libraryId
+            local groupReplaced = 0
 
             -- Detect server major version once per service group — see
             -- publishServiceProvider.lua's getServerMajorVersion for full
@@ -806,6 +825,7 @@ local function pushSelected()
                             log('    ✓ replace-via-copy succeeded: new=' .. newId)
                             pushUuidRemapToDarkroom(entry.props.darkroomBaseUrl, gApiKey, entry.remoteId, newId)
                             stats.replaced = stats.replaced + 1
+                            groupReplaced = groupReplaced + 1
                             clearedEntries[#clearedEntries + 1] = {
                                 photoId = pid, collectionId = entry.collectionId,
                                 newRemoteId = newId, newUrl = gUrl .. '/photos/' .. newId,
@@ -821,6 +841,7 @@ local function pushSelected()
                             log('    ✓ re-uploaded (Immich will re-extract embedded metadata)')
                             deleteShadow(gUrl, gApiKey, shadowId)  -- v0.10.1: purge the trashed copy
                             stats.replaced = stats.replaced + 1
+                            groupReplaced = groupReplaced + 1
                             clearedEntries[#clearedEntries + 1] = {
                                 photoId = pid, collectionId = entry.collectionId,
                             }
@@ -832,6 +853,10 @@ local function pushSelected()
                 end
 
                 progress:setPortionComplete(doneCount, #toRender)
+            end
+
+            if groupReplaced > 0 then
+                pushCacheBustToDarkroom(group.entry.props.darkroomBaseUrl, gApiKey)
             end
         end
 
