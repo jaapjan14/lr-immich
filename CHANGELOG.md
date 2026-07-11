@@ -1,5 +1,50 @@
 # lr-immich changelog
 
+## 0.12.0 — 2026-07-10 — real-time UUID reconciliation with Darkroom Log
+
+Immich v3's copy-based REPLACE (see 0.11.0) means the asset UUID changes on
+every republish of an already-published photo. `copyAsset` copies Immich's
+own native album membership, but it has no idea Darkroom Log's `prints.json`
+(keyed by `immichId`) or `albums.json` (`assets: [uuid,...]` arrays, some
+embedded on the public lakatua.me portfolio) even exist. Left alone, any
+already-printed or already-albumed photo would go stale — broken thumbnail —
+the instant it's next edited in Lightroom, for however long it takes a
+separate reconciliation pass to run. Since some of those albums are public,
+that's visitor-facing breakage, not just an internal inconvenience.
+
+**New `pushUuidRemapToDarkroom()`** — mirrors the existing title-push
+(`pushTitleToDarkroom`) exactly: fires immediately after `copyAsset`
+succeeds, in the same publish operation that changed the UUID, POSTs
+`{oldId, newId}` to Darkroom's new `POST /api/lr-uuid-remap` endpoint
+(darkroom-log CHANGELOG v1.5.81), same auth (the caller's Immich API key,
+validated by Darkroom against Immich's `/users/me`). Best-effort: a failure
+here is logged but never fails the publish — same as the title push.
+
+- `publishServiceProvider.lua`: `pushUuidRemapToDarkroom` added, called
+  alongside the existing `pushTitleToDarkroom` in the v3 REPLACE branch.
+- `pushSelected.lua`: same addition — this file previously had **no**
+  Darkroom integration at all (no title push either); this is net new here,
+  wired through the per-service `entry.props.darkroomBaseUrl` from the
+  0.11.0 multi-service fix.
+- Verified: the Darkroom endpoint's substitution logic was tested against a
+  real copy of production `prints.json`/`albums.json` before deploying
+  (a UUID present in both a print and two albums, a UUID used as an album
+  cover, and a nonexistent UUID as a safe no-op) — all correct. Live-fired
+  from the plugin against the real Darkroom server (currently returns 401 in
+  throwaway-instance testing, as expected — the throwaway Immich API key
+  can't authenticate against the real Immich `/users/me` check Darkroom
+  validates against; confirms the request/response plumbing works and,
+  importantly, that a Darkroom failure does NOT fail the publish). Full
+  success-path verification (real 200, real file patch via the live plugin)
+  will happen naturally during the actual v3 production cutover.
+- The standalone `immich-v3-reconcile.py` script (Mac-side) remains as a
+  periodic safety net for the rare case Darkroom is unreachable at the exact
+  moment of a publish — no longer the primary mechanism for keeping
+  `prints.json`/`albums.json` in sync.
+- Also fixed a stale doc comment in `pushSelected.lua`'s header (still said
+  "uses the FIRST" configured publish service — the actual multi-service
+  fix landed in 0.11.0, the comment just never got updated).
+
 ## 0.11.0 — 2026-07-08 — Immich v3 support (copy-based REPLACE) + a real date-format bug fix
 
 Immich v3 removes `PUT /assets/{id}/original` (the `asset.replace` permission

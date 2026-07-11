@@ -25,7 +25,7 @@ local LOG_PATH = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.11.0] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.0] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -771,6 +771,26 @@ end
 --      albums/search either way, so this is fine as a fire-and-forget
 --      best-effort step; actual space reclaim happens via periodic
 --      POST /trash/empty, not inline here.
+-- v3 replace changes the asset UUID — external, non-LR consumers keyed by
+-- Immich UUID (Darkroom Log's prints.json immichId field, albums.json
+-- assets arrays) have no way to find out on their own. Append one
+-- {oldId, newId, timestamp} JSON line per remap for reconciliation tooling
+-- to consume later (see the immich-v3-migration-plan memory / Phase 4).
+-- JSON Lines (one object per line, append-only) rather than a whole-file
+-- rewrite — no read-modify-write race, unlike signatures.lua. Best-effort:
+-- a logging failure never fails the publish itself.
+local REMAP_LOG_PATH = LrPathUtils.child(SIG_DIR, 'uuid-remaps.jsonl')
+local function logUuidRemap(oldId, newId)
+    local f = io.open(REMAP_LOG_PATH, 'a')
+    if not f then
+        log('    ⚠ could not open uuid-remaps.jsonl for logging (old=' .. tostring(oldId) .. ' new=' .. tostring(newId) .. ')')
+        return
+    end
+    f:write(string.format('{"oldId":%s,"newId":%s,"timestamp":%s}\n',
+        jsonString(oldId), jsonString(newId), jsonString(os.date('!%Y-%m-%dT%H:%M:%SZ'))))
+    f:close()
+end
+
 -- Returns (newId, nil) on success or (nil, err) on failure. Unlike the old
 -- replaceExisting, there's no shadow id to return — v3's copy response is
 -- a bare 204, nothing to parse.
@@ -801,6 +821,11 @@ local function replaceViaCopy(publishSettings, jpegPath, oldRemoteId, lrPhoto)
             'replaceViaCopy: copyAsset FAILED (old=%s new=%s) HTTP %s: %s — new asset is live but old was NOT deleted, needs manual reconciliation',
             oldRemoteId, newId, tostring(copyStatus), tostring(copyResp))
     end
+
+    -- Copy succeeded — the UUID change is now real and permanent for any
+    -- external consumer. Log it regardless of whether step 3's delete
+    -- below succeeds.
+    logUuidRemap(oldRemoteId, newId)
 
     -- Step 3: trash the old asset. Only after the copy succeeded.
     local delBody = '{"ids":[' .. jsonString(oldRemoteId) .. '],"force":true}'
@@ -1046,6 +1071,30 @@ local function pushTitleToDarkroom(publishSettings, remoteId, lrPhoto)
         log(string.format('    ✓ darkroom title push: asset=%s title=%q', remoteId, title))
     else
         log(string.format('    ⚠ darkroom title push failed (best-effort): status=%d body=%s',
+            status or 0, tostring(resp)))
+    end
+end
+
+-- Push an old->new UUID remap to Darkroom the instant it happens (v3
+-- copy-based replace only — the legacy PUT-replace path preserves the UUID,
+-- so there's nothing to push there). Immich's copyAsset has no idea
+-- Darkroom's prints.json/albums.json exist, so without this an already-
+-- printed or already-albumed photo goes stale (broken thumbnail, some of
+-- which are public via lakatua.me embeds) until a separate reconciliation
+-- pass happens to run. Mirrors pushTitleToDarkroom exactly: best-effort,
+-- never fails the publish. See darkroom-log CHANGELOG v1.5.81.
+local function pushUuidRemapToDarkroom(publishSettings, oldId, newId)
+    local drUrl = normalizeUrl(publishSettings.darkroomBaseUrl)
+    if drUrl == '' then return end
+    if not oldId or oldId == '' or not newId or newId == '' then return end
+    local apiKey = getApiKey(publishSettings)
+    if not apiKey or apiKey == '' then return end
+    local body = '{"oldId":' .. jsonString(oldId) .. ',"newId":' .. jsonString(newId) .. '}'
+    local status, resp = curlJson('POST', drUrl .. '/api/lr-uuid-remap', apiKey, body)
+    if status == 200 or status == 204 then
+        log(string.format('    ✓ darkroom uuid-remap push: old=%s new=%s resp=%s', oldId, newId, tostring(resp)))
+    else
+        log(string.format('    ⚠ darkroom uuid-remap push failed (best-effort): status=%d body=%s — will still be caught by the periodic reconciliation script',
             status or 0, tostring(resp)))
     end
 end
@@ -1370,6 +1419,7 @@ function provider.processRenderedPhotos(functionContext, exportContext)
                     if newId then
                         log('    ✓ replace-via-copy succeeded: old=' .. remoteId .. ' new=' .. newId)
                         pushTitleToDarkroom(publishSettings, newId, photo)
+                        pushUuidRemapToDarkroom(publishSettings, remoteId, newId)
                         rendition:recordPublishedPhotoId(newId)
                         rendition:recordPublishedPhotoUrl(baseUrl .. '/photos/' .. newId)
                         if photoId then

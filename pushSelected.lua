@@ -27,7 +27,9 @@ Limitations:
      Unpublished selections are skipped — use regular Publish for those.
   2. Re-renders bytes every time (no fast metadata-only path anymore) —
      that's the cost of never corrupting dates again.
-  3. Multiple lr-immich publish services configured: uses the FIRST.
+  3. (RESOLVED v0.11.0) Previously used only the FIRST configured lr-immich
+     publish service if more than one existed. Now walks all of them and
+     groups by each photo's actual owning service.
 ------------------------------------------------------------------------------]]
 
 local LrApplication     = import 'LrApplication'
@@ -48,7 +50,7 @@ local LOG_PATH  = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.11.0] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.0] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -563,6 +565,43 @@ local function getServerMajorVersion(url, apiKey)
     return verStr and tonumber(verStr) or nil
 end
 
+-- Mirrors publishServiceProvider.lua's logUuidRemap — see that file for
+-- the full rationale. Same JSON-Lines append-only sidecar, shared path (both
+-- files write to the same uuid-remaps.jsonl regardless of which entry point
+-- did the replace).
+local REMAP_LOG_PATH = LrPathUtils.child(SIG_DIR, 'uuid-remaps.jsonl')
+local function logUuidRemap(oldId, newId)
+    local f = io.open(REMAP_LOG_PATH, 'a')
+    if not f then
+        log('    ⚠ could not open uuid-remaps.jsonl for logging (old=' .. tostring(oldId) .. ' new=' .. tostring(newId) .. ')')
+        return
+    end
+    f:write(string.format('{"oldId":%s,"newId":%s,"timestamp":%s}\n',
+        jsonString(oldId), jsonString(newId), jsonString(os.date('!%Y-%m-%dT%H:%M:%SZ'))))
+    f:close()
+end
+
+-- Mirrors publishServiceProvider.lua's pushUuidRemapToDarkroom — see that
+-- file for the full rationale (real-time fix for prints.json/albums.json
+-- going stale on a v3 copy-based replace, since copyAsset has no idea those
+-- files exist). This file has no existing Darkroom integration at all
+-- (unlike publishServiceProvider.lua's title push) — this is net new here.
+-- Best-effort: never fails the push.
+local function pushUuidRemapToDarkroom(darkroomUrl, apiKey, oldId, newId)
+    local drUrl = normalizeUrl(darkroomUrl)
+    if drUrl == '' then return end
+    if not oldId or oldId == '' or not newId or newId == '' then return end
+    if not apiKey or apiKey == '' then return end
+    local body = '{"oldId":' .. jsonString(oldId) .. ',"newId":' .. jsonString(newId) .. '}'
+    local status, resp = curlJson('POST', drUrl .. '/api/lr-uuid-remap', apiKey, body)
+    if status == 200 or status == 204 then
+        log(string.format('    ✓ darkroom uuid-remap push: old=%s new=%s resp=%s', oldId, newId, tostring(resp)))
+    else
+        log(string.format('    ⚠ darkroom uuid-remap push failed (best-effort): status=%d body=%s — will still be caught by the periodic reconciliation script',
+            status or 0, tostring(resp)))
+    end
+end
+
 -- Mirrors publishServiceProvider.lua's replaceViaCopy (see that file for
 -- the full rationale + verification notes). Same 3-step dance: upload-new,
 -- PUT /assets/copy, delete-old. Returns (newId, nil) or (nil, err).
@@ -579,6 +618,8 @@ local function replaceViaCopy(url, apiKey, deviceId, libraryId, jpegPath, oldRem
             'replaceViaCopy: copyAsset FAILED (old=%s new=%s) HTTP %s: %s — new asset is live but old was NOT deleted, needs manual reconciliation',
             oldRemoteId, newId, tostring(copyStatus), tostring(copyResp))
     end
+
+    logUuidRemap(oldRemoteId, newId)
 
     local delBody = '{"ids":[' .. jsonString(oldRemoteId) .. '],"force":true}'
     local delStatus, delResp = curlJson('DELETE', url .. '/api/assets', apiKey, delBody)
@@ -749,6 +790,7 @@ local function pushSelected()
                         local newId, err = replaceViaCopy(gUrl, gApiKey, gDeviceId, gLibraryId, pathOrMsg, entry.remoteId, photo)
                         if newId then
                             log('    ✓ replace-via-copy succeeded: new=' .. newId)
+                            pushUuidRemapToDarkroom(entry.props.darkroomBaseUrl, gApiKey, entry.remoteId, newId)
                             stats.replaced = stats.replaced + 1
                             clearedEntries[#clearedEntries + 1] = {
                                 photoId = pid, collectionId = entry.collectionId,
