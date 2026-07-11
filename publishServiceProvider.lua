@@ -25,7 +25,7 @@ local LOG_PATH = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.2] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.3] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -862,7 +862,7 @@ local function replaceViaCopy(publishSettings, jpegPath, oldRemoteId, lrPhoto)
             oldRemoteId, tostring(delStatus), tostring(delResp), newId))
     end
 
-    return newId, nil
+    return newId, nil, origCreatedAt
 end
 
 -- Fetch ALL tags in the user's Immich account. Returns nameToId map.
@@ -1107,13 +1107,17 @@ end
 -- which are public via lakatua.me embeds) until a separate reconciliation
 -- pass happens to run. Mirrors pushTitleToDarkroom exactly: best-effort,
 -- never fails the publish. See darkroom-log CHANGELOG v1.5.81.
-local function pushUuidRemapToDarkroom(publishSettings, oldId, newId)
+local function pushUuidRemapToDarkroom(publishSettings, oldId, newId, originalCreatedAt)
     local drUrl = normalizeUrl(publishSettings.darkroomBaseUrl)
     if drUrl == '' then return end
     if not oldId or oldId == '' or not newId or newId == '' then return end
     local apiKey = getApiKey(publishSettings)
     if not apiKey or apiKey == '' then return end
-    local body = '{"oldId":' .. jsonString(oldId) .. ',"newId":' .. jsonString(newId) .. '}'
+    local body = '{"oldId":' .. jsonString(oldId) .. ',"newId":' .. jsonString(newId)
+    if originalCreatedAt and originalCreatedAt ~= '' then
+        body = body .. ',"originalCreatedAt":' .. jsonString(originalCreatedAt)
+    end
+    body = body .. '}'
     local status, resp = curlJson('POST', drUrl .. '/api/lr-uuid-remap', apiKey, body)
     if status == 200 or status == 204 then
         log(string.format('    ✓ darkroom uuid-remap push: old=%s new=%s resp=%s', oldId, newId, tostring(resp)))
@@ -1458,11 +1462,11 @@ function provider.processRenderedPhotos(functionContext, exportContext)
                     -- resulting UUID CHANGES (unlike the legacy path below,
                     -- which preserves it) — record the NEW id, not remoteId.
                     log('    → REPLACE path (v3 copy-based: upload-new + copyAsset + delete-old, old=' .. remoteId .. ')')
-                    local newId, err = replaceViaCopy(publishSettings, jpegPath, remoteId, photo)
+                    local newId, err, origCreatedAt = replaceViaCopy(publishSettings, jpegPath, remoteId, photo)
                     if newId then
                         log('    ✓ replace-via-copy succeeded: old=' .. remoteId .. ' new=' .. newId)
                         pushTitleToDarkroom(publishSettings, newId, photo)
-                        pushUuidRemapToDarkroom(publishSettings, remoteId, newId)
+                        pushUuidRemapToDarkroom(publishSettings, remoteId, newId, origCreatedAt)
                         rendition:recordPublishedPhotoId(newId)
                         rendition:recordPublishedPhotoUrl(baseUrl .. '/photos/' .. newId)
                         if photoId then

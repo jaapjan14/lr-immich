@@ -50,7 +50,7 @@ local LOG_PATH  = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.2] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.3] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -591,12 +591,16 @@ end
 -- files exist). This file has no existing Darkroom integration at all
 -- (unlike publishServiceProvider.lua's title push) — this is net new here.
 -- Best-effort: never fails the push.
-local function pushUuidRemapToDarkroom(darkroomUrl, apiKey, oldId, newId)
+local function pushUuidRemapToDarkroom(darkroomUrl, apiKey, oldId, newId, originalCreatedAt)
     local drUrl = normalizeUrl(darkroomUrl)
     if drUrl == '' then return end
     if not oldId or oldId == '' or not newId or newId == '' then return end
     if not apiKey or apiKey == '' then return end
-    local body = '{"oldId":' .. jsonString(oldId) .. ',"newId":' .. jsonString(newId) .. '}'
+    local body = '{"oldId":' .. jsonString(oldId) .. ',"newId":' .. jsonString(newId)
+    if originalCreatedAt and originalCreatedAt ~= '' then
+        body = body .. ',"originalCreatedAt":' .. jsonString(originalCreatedAt)
+    end
+    body = body .. '}'
     local status, resp = curlJson('POST', drUrl .. '/api/lr-uuid-remap', apiKey, body)
     if status == 200 or status == 204 then
         log(string.format('    ✓ darkroom uuid-remap push: old=%s new=%s resp=%s', oldId, newId, tostring(resp)))
@@ -660,7 +664,7 @@ local function replaceViaCopy(url, apiKey, deviceId, libraryId, jpegPath, oldRem
             oldRemoteId, tostring(delStatus), tostring(delResp), newId))
     end
 
-    return newId, nil
+    return newId, nil, origCreatedAt
 end
 
 local function pushSelected()
@@ -820,10 +824,10 @@ local function pushSelected()
                         -- rewrite below (this file has no rendition:recordPublishedPhotoId
                         -- equivalent — see the batched-SQL section).
                         log(string.format('  %s: REPLACE (v3 copy-based, old=%s)', fileName, entry.remoteId))
-                        local newId, err = replaceViaCopy(gUrl, gApiKey, gDeviceId, gLibraryId, pathOrMsg, entry.remoteId, photo)
+                        local newId, err, origCreatedAt = replaceViaCopy(gUrl, gApiKey, gDeviceId, gLibraryId, pathOrMsg, entry.remoteId, photo)
                         if newId then
                             log('    ✓ replace-via-copy succeeded: new=' .. newId)
-                            pushUuidRemapToDarkroom(entry.props.darkroomBaseUrl, gApiKey, entry.remoteId, newId)
+                            pushUuidRemapToDarkroom(entry.props.darkroomBaseUrl, gApiKey, entry.remoteId, newId, origCreatedAt)
                             stats.replaced = stats.replaced + 1
                             groupReplaced = groupReplaced + 1
                             clearedEntries[#clearedEntries + 1] = {

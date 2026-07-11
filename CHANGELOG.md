@@ -1,5 +1,25 @@
 # lr-immich changelog
 
+## 0.12.3 — 2026-07-11 — send originalCreatedAt to Darkroom, retire the periodic restore script
+
+`replaceViaCopy()` in both files already captured the old asset's `createdAt`
+before deleting it (v0.12.1) and logged it locally, but only a separate
+Mac-side script (`immich-restore-created-at.py`, run manually/periodically)
+ever did anything with it. In practice the situations that need this
+(stale-flag republishes, not just genuine edits) come up often enough that
+"periodic" wasn't good enough — Upload Date would sit wrong until someone
+remembered to run the script.
+
+Both `replaceViaCopy()` implementations now return `origCreatedAt` as a
+third value, and `pushUuidRemapToDarkroom()` (already fired synchronously
+right after `copyAsset` succeeds) now sends it along as an optional
+`originalCreatedAt` field. Darkroom Log v1.5.84 does the actual Postgres
+restore server-side, using a new dedicated least-privilege Postgres role
+(`darkroom_svc`, scoped via GRANT to exactly `SELECT(id)`/`UPDATE(createdAt)`
+on `asset` — not Immich's own superuser) — see Darkroom's own CHANGELOG for
+the full security rationale. `immich-restore-created-at.py` still exists as
+a manual fallback/audit tool but is no longer load-bearing.
+
 ## 0.12.2 — 2026-07-11 — bust Darkroom's full-sweep cache after every publish
 
 Found live while testing 0.12.1: both the "Last Edited" sort and the
