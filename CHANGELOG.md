@@ -1,5 +1,34 @@
 # lr-immich changelog
 
+## 0.12.1 — 2026-07-11 — capture original createdAt before it's lost
+
+v3's copy-based replace inserts a genuinely new asset row, which resets
+Immich's own `createdAt` (row-creation bookkeeping) to now — separate from
+`fileCreatedAt`/EXIF `dateTimeOriginal` (the actual capture date, always
+correct) but real enough to make Darkroom Log's "Upload Date" sort show
+every edited photo as freshly uploaded. Spotted live: an 18-photo real
+production batch republish all landed at the top of that sort.
+
+`replaceViaCopy()` in both files now `GET`s the old asset right before
+deleting it and captures `createdAt`, adding it to the existing
+`uuid-remaps.jsonl` entry as `originalCreatedAt` (was `{oldId,newId,
+timestamp}`, now `{oldId,newId,timestamp,originalCreatedAt}`). No live
+Postgres write from the plugin itself — that stays out of the publish path
+on purpose, same reasoning as why the Darkroom UUID push is HTTP instead of
+SSH. A new Mac-side script, `immich-restore-created-at.py`, reads the log
+and restores `createdAt` via a direct Postgres UPDATE (Immich's API has no
+field for it) — run periodically, not urgently.
+
+Companion change in Darkroom Log v1.5.82: a new "Last Edited" sort using
+Immich's `updatedAt`, which needed zero fix — it was already correct.
+Together: Date Taken / Uploaded / Last Edited are now three distinct,
+meaningful axes instead of one field getting silently overwritten.
+
+Known gap: the 18-photo batch that surfaced this predates the fix — those
+photos' true original `createdAt` is unrecoverable (old asset rows already
+purged from Postgres by the time this shipped). Everything from here
+forward captures correctly.
+
 ## 0.12.0 — 2026-07-10 — real-time UUID reconciliation with Darkroom Log
 
 Immich v3's copy-based REPLACE (see 0.11.0) means the asset UUID changes on

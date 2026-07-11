@@ -50,7 +50,7 @@ local LOG_PATH  = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.0] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.1] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -570,14 +570,18 @@ end
 -- files write to the same uuid-remaps.jsonl regardless of which entry point
 -- did the replace).
 local REMAP_LOG_PATH = LrPathUtils.child(SIG_DIR, 'uuid-remaps.jsonl')
-local function logUuidRemap(oldId, newId)
+-- originalCreatedAt (optional): see publishServiceProvider.lua's logUuidRemap
+-- for the full rationale (restores Immich's createdAt via a periodic
+-- Postgres-write script, separating "Uploaded" from "Last Edited").
+local function logUuidRemap(oldId, newId, originalCreatedAt)
     local f = io.open(REMAP_LOG_PATH, 'a')
     if not f then
         log('    ⚠ could not open uuid-remaps.jsonl for logging (old=' .. tostring(oldId) .. ' new=' .. tostring(newId) .. ')')
         return
     end
-    f:write(string.format('{"oldId":%s,"newId":%s,"timestamp":%s}\n',
-        jsonString(oldId), jsonString(newId), jsonString(os.date('!%Y-%m-%dT%H:%M:%SZ'))))
+    f:write(string.format('{"oldId":%s,"newId":%s,"timestamp":%s,"originalCreatedAt":%s}\n',
+        jsonString(oldId), jsonString(newId), jsonString(os.date('!%Y-%m-%dT%H:%M:%SZ')),
+        originalCreatedAt and jsonString(originalCreatedAt) or 'null'))
     f:close()
 end
 
@@ -606,6 +610,16 @@ end
 -- the full rationale + verification notes). Same 3-step dance: upload-new,
 -- PUT /assets/copy, delete-old. Returns (newId, nil) or (nil, err).
 local function replaceViaCopy(url, apiKey, deviceId, libraryId, jpegPath, oldRemoteId, lrPhoto)
+    -- Step 0: capture the old asset's createdAt before it's gone. See
+    -- publishServiceProvider.lua's replaceViaCopy for the full rationale.
+    local origCreatedAt = nil
+    do
+        local gstatus, gbody = curlJson('GET', url .. '/api/assets/' .. oldRemoteId, apiKey, nil)
+        if gstatus == 200 and gbody then
+            origCreatedAt = gbody:match('"createdAt"%s*:%s*"([^"]+)"')
+        end
+    end
+
     local newId, uerr = uploadNewAsset(url, apiKey, deviceId, libraryId, jpegPath, lrPhoto)
     if not newId then
         return nil, 'replaceViaCopy: upload step failed: ' .. tostring(uerr)
@@ -619,7 +633,7 @@ local function replaceViaCopy(url, apiKey, deviceId, libraryId, jpegPath, oldRem
             oldRemoteId, newId, tostring(copyStatus), tostring(copyResp))
     end
 
-    logUuidRemap(oldRemoteId, newId)
+    logUuidRemap(oldRemoteId, newId, origCreatedAt)
 
     local delBody = '{"ids":[' .. jsonString(oldRemoteId) .. '],"force":true}'
     local delStatus, delResp = curlJson('DELETE', url .. '/api/assets', apiKey, delBody)

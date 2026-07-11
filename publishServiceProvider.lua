@@ -25,7 +25,7 @@ local LOG_PATH = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.0] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.1] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -780,14 +780,26 @@ end
 -- rewrite — no read-modify-write race, unlike signatures.lua. Best-effort:
 -- a logging failure never fails the publish itself.
 local REMAP_LOG_PATH = LrPathUtils.child(SIG_DIR, 'uuid-remaps.jsonl')
-local function logUuidRemap(oldId, newId)
+-- originalCreatedAt (optional): the OLD asset's Immich createdAt, captured
+-- before it's deleted. v3's copy-based replace inserts a genuinely NEW
+-- asset row, so Immich's own createdAt (bookkeeping: "when was this row
+-- inserted") resets to now — copyAsset has no field for it, there's no API
+-- way to preserve it. Logged here so a periodic script can restore it via
+-- a direct Postgres UPDATE (not done live — this is cosmetic, unlike the
+-- Darkroom push above, so it doesn't need to be synchronous). This
+-- separates "Date Taken" (fileCreatedAt, always correct) from "Uploaded"
+-- (createdAt, restored to the true first-upload date) from "Last Edited"
+-- (Immich's updatedAt, which is already correct with zero fix needed —
+-- see Darkroom Log CHANGELOG for the new sort mode that surfaces it).
+local function logUuidRemap(oldId, newId, originalCreatedAt)
     local f = io.open(REMAP_LOG_PATH, 'a')
     if not f then
         log('    ⚠ could not open uuid-remaps.jsonl for logging (old=' .. tostring(oldId) .. ' new=' .. tostring(newId) .. ')')
         return
     end
-    f:write(string.format('{"oldId":%s,"newId":%s,"timestamp":%s}\n',
-        jsonString(oldId), jsonString(newId), jsonString(os.date('!%Y-%m-%dT%H:%M:%SZ'))))
+    f:write(string.format('{"oldId":%s,"newId":%s,"timestamp":%s,"originalCreatedAt":%s}\n',
+        jsonString(oldId), jsonString(newId), jsonString(os.date('!%Y-%m-%dT%H:%M:%SZ')),
+        originalCreatedAt and jsonString(originalCreatedAt) or 'null'))
     f:close()
 end
 
@@ -799,6 +811,18 @@ local function replaceViaCopy(publishSettings, jpegPath, oldRemoteId, lrPhoto)
     local apiKey = getApiKey(publishSettings)
     if url == '' or not apiKey or apiKey == '' then
         return nil, 'Immich URL or API key not configured.'
+    end
+
+    -- Step 0: capture the old asset's Immich createdAt before it's gone —
+    -- needed for the periodic createdAt-restore script (see logUuidRemap).
+    -- Best-effort: if this GET fails, the remap still proceeds, just
+    -- without a createdAt to restore later.
+    local origCreatedAt = nil
+    do
+        local gstatus, gbody = curlJson('GET', url .. '/api/assets/' .. oldRemoteId, apiKey, nil)
+        if gstatus == 200 and gbody then
+            origCreatedAt = gbody:match('"createdAt"%s*:%s*"([^"]+)"')
+        end
     end
 
     -- Step 1: upload the re-rendered JPEG as a new asset (reuses the same
@@ -825,7 +849,7 @@ local function replaceViaCopy(publishSettings, jpegPath, oldRemoteId, lrPhoto)
     -- Copy succeeded — the UUID change is now real and permanent for any
     -- external consumer. Log it regardless of whether step 3's delete
     -- below succeeds.
-    logUuidRemap(oldRemoteId, newId)
+    logUuidRemap(oldRemoteId, newId, origCreatedAt)
 
     -- Step 3: trash the old asset. Only after the copy succeeded.
     local delBody = '{"ids":[' .. jsonString(oldRemoteId) .. '],"force":true}'
