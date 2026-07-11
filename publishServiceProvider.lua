@@ -25,7 +25,7 @@ local LOG_PATH = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.3] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.4] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -1543,20 +1543,47 @@ function provider.processRenderedPhotos(functionContext, exportContext)
         if catalogPath and collId then
             local ids = table.concat(clearedPhotoIds, ',')
             local nCleared = #clearedPhotoIds
+            -- v0.12.4: SELECT changes() right after the UPDATE, output
+            -- redirected to a temp file, so we can verify the row count
+            -- sqlite3 ACTUALLY touched matches what we expected. Found live
+            -- 2026-07-11: a giant 3211-photo single-batch flag-clear
+            -- reported rc=0 (success) but had silently missed ~60 rows —
+            -- rc=0 only means "no lock/syntax error," not "every row
+            -- matched." This surfaces that class of failure immediately
+            -- in the log instead of it sitting invisible for days.
+            local changesPath = os.tmpname()
             local sql = 'BEGIN IMMEDIATE;'
                      .. ' UPDATE AgRemotePhoto SET photoNeedsUpdating = 0'
                      .. ' WHERE collection = ' .. collId
                      .. ' AND photo IN (' .. ids .. ');'
+                     .. ' SELECT changes();'
                      .. ' COMMIT;'
             local cmd = string.format(
-                '/usr/bin/sqlite3 -cmd %s %s %s',
+                '/usr/bin/sqlite3 -cmd %s %s %s > %s 2>&1',
                 shellEscape('.timeout 30000'),
                 shellEscape(catalogPath),
-                shellEscape(sql))
+                shellEscape(sql),
+                shellEscape(changesPath))
             LrTasks.startAsyncTask(function()
                 LrTasks.sleep(3)  -- let LR commit + finalize the publish, then go idle
                 local rc = execResilient(cmd, 'flag-clear-deferred')
-                log(string.format('  deferred flag-clear: %d photos, rc=%d', nCleared, rc))
+                local actual = nil
+                if rc == 0 then
+                    local f = io.open(changesPath, 'r')
+                    if f then
+                        local content = f:read('*a') or ''
+                        f:close()
+                        actual = tonumber((content:match('(%d+)%s*$')))
+                    end
+                    if actual and actual ~= nCleared then
+                        log(string.format(
+                            '  ⚠ flag-clear ROW COUNT MISMATCH: expected %d, sqlite3 actually updated %d — %d flag(s) may not have cleared (collection=%s)',
+                            nCleared, actual, nCleared - actual, tostring(collId)))
+                    end
+                end
+                os.remove(changesPath)
+                log(string.format('  deferred flag-clear: %d photos, rc=%d%s', nCleared, rc,
+                    actual and (', verified=' .. actual) or ''))
             end)
             log(string.format('  flag-clear scheduled (deferred, 3s): %d photos', nCleared))
         else

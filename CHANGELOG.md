@@ -1,5 +1,27 @@
 # lr-immich changelog
 
+## 0.12.4 — 2026-07-11 — verify flag-clear row counts, don't just trust rc=0
+
+Root-caused the "seemingly random need-to-be-republish" reports investigated
+this session: a giant 3211-photo single-batch flag-clear on 2026-07-06
+silently missed roughly 60+ rows (all TIFF/PSD external-edit files so far
+found) while still reporting `rc=0`. `rc=0` from sqlite3 only means "no
+lock/syntax error" — it says nothing about whether the `UPDATE ... WHERE
+photo IN (...)` actually matched every row in the list. Those ~60 photos
+sat silently flagged for 5 days; LR appears to evaluate/persist a photo's
+own `photoNeedsUpdating` status lazily (only when that photo is actually
+rendered by the Library grid or touched by a Publish run), so they surfaced
+in bursts as photos were browsed or republished, looking like an ongoing
+"random" bug rather than one bounded historical event.
+
+Both flag-clear implementations now append `SELECT changes();` after every
+`UPDATE` in the batched SQL, redirect sqlite3's output to a temp file,
+sum/parse it, and log a loud `⚠ ROW COUNT MISMATCH` warning if the actual
+count doesn't match what was expected — instead of silently trusting
+`rc=0`. This doesn't prevent a future giant-batch partial miss, but it
+means one would show up immediately in `/tmp/lr-immich.log`, not get
+discovered days later while browsing.
+
 ## 0.12.3 — 2026-07-11 — send originalCreatedAt to Darkroom, retire the periodic restore script
 
 `replaceViaCopy()` in both files already captured the old asset's `createdAt`

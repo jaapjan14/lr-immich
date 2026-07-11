@@ -50,7 +50,7 @@ local LOG_PATH  = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.3] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.4] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -902,33 +902,59 @@ local function pushSelected()
                     byColl[e.collectionId] = byColl[e.collectionId] or {}
                     table.insert(byColl[e.collectionId], e.photoId)
                 end
+                -- v0.12.4: SELECT changes() after every UPDATE, output
+                -- redirected to a temp file, summed and compared against
+                -- the expected total. Mirrors publishServiceProvider.lua's
+                -- same fix — see that file for the full rationale (a
+                -- giant single-batch flag-clear silently missed rows while
+                -- still reporting rc=0 on 2026-07-06, invisible for days).
                 local sqlParts = { 'BEGIN IMMEDIATE;' }
                 for cid, pids in pairs(byColl) do
                     sqlParts[#sqlParts + 1] = string.format(
                         ' UPDATE AgRemotePhoto SET photoNeedsUpdating = 0' ..
-                        ' WHERE collection = %d AND photo IN (%s);',
+                        ' WHERE collection = %d AND photo IN (%s);' ..
+                        ' SELECT changes();',
                         cid, table.concat(pids, ','))
                 end
                 for _, e in ipairs(remapped) do
                     sqlParts[#sqlParts + 1] = string.format(
                         ' UPDATE AgRemotePhoto SET remoteId = %s, url = %s, photoNeedsUpdating = 0' ..
-                        ' WHERE collection = %d AND photo = %d;',
+                        ' WHERE collection = %d AND photo = %d;' ..
+                        ' SELECT changes();',
                         sqlString(e.newRemoteId), sqlString(e.newUrl), e.collectionId, e.photoId)
                 end
                 sqlParts[#sqlParts + 1] = ' COMMIT;'
 
+                local changesPath = os.tmpname()
                 local cmd = string.format(
-                    '/usr/bin/sqlite3 -cmd %s %s %s',
+                    '/usr/bin/sqlite3 -cmd %s %s %s > %s 2>&1',
                     shellEscape('.timeout 30000'),
                     shellEscape(catalogPath),
-                    shellEscape(table.concat(sqlParts)))
+                    shellEscape(table.concat(sqlParts)),
+                    shellEscape(changesPath))
                 local nEntries = #clearedEntries
                 local nc = 0; for _ in pairs(byColl) do nc = nc + 1 end
                 LrTasks.startAsyncTask(function()
                     LrTasks.sleep(3)  -- let LR commit + go idle before we write
                     local rc = execResilient(cmd, 'flag-clear-deferred')
-                    log(string.format('  deferred flag-clear: %d photo(s) across %d collection(s), %d remoteId remap(s), rc=%d',
-                        #legacy, nc, #remapped, rc))
+                    local actual = nil
+                    if rc == 0 then
+                        local f = io.open(changesPath, 'r')
+                        if f then
+                            local content = f:read('*a') or ''
+                            f:close()
+                            actual = 0
+                            for n in content:gmatch('(%d+)') do actual = actual + tonumber(n) end
+                        end
+                        if actual and actual ~= nEntries then
+                            log(string.format(
+                                '  ⚠ flag-clear ROW COUNT MISMATCH: expected %d, sqlite3 actually updated %d — %d flag(s)/remap(s) may not have applied',
+                                nEntries, actual, nEntries - actual))
+                        end
+                    end
+                    os.remove(changesPath)
+                    log(string.format('  deferred flag-clear: %d photo(s) across %d collection(s), %d remoteId remap(s), rc=%d%s',
+                        #legacy, nc, #remapped, rc, actual and (', verified=' .. actual) or ''))
                 end)
                 log(string.format('  flag-clear/remap scheduled (deferred, 3s): %d legacy across %d collection(s), %d remapped',
                     #legacy, nc, #remapped))
