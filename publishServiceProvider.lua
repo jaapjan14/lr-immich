@@ -25,7 +25,7 @@ local LOG_PATH = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.4] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.5] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -1581,7 +1581,13 @@ function provider.processRenderedPhotos(functionContext, exportContext)
                             nCleared, actual, nCleared - actual, tostring(collId)))
                     end
                 end
-                os.remove(changesPath)
+                -- v0.12.5: os.remove doesn't exist in LR's sandboxed Lua
+                -- (crashed the async task with "attempt to call field
+                -- 'remove' (a nil value)", surfacing as a scary LR error
+                -- dialog even though the actual flag-clear had already
+                -- succeeded by this point). Shell out via the same
+                -- LrTasks.execute path already used for everything else.
+                LrTasks.execute('/bin/rm -f ' .. shellEscape(changesPath))
                 log(string.format('  deferred flag-clear: %d photos, rc=%d%s', nCleared, rc,
                     actual and (', verified=' .. actual) or ''))
             end)

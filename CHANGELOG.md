@@ -1,5 +1,23 @@
 # lr-immich changelog
 
+## 0.12.5 — 2026-07-11 — fix a live crash in v0.12.4's own cleanup code
+
+Found live within hours of shipping v0.12.4: `os.remove(changesPath)` —
+used to delete the temp file holding the new row-count-verification
+output — threw `attempt to call field 'remove' (a nil value)` and popped
+a scary "An internal error has occurred" dialog in Lightroom. `os.remove`
+doesn't exist in LR's sandboxed Lua environment; only a restricted subset
+of the standard `os` library is exposed (confirmed `os.tmpname`/`os.date`
+work fine, `os.remove` does not).
+
+The actual flag-clear UPDATE runs earlier in the same function and had
+already succeeded by the time this crashed — verified directly against
+the catalog (0 still flagged) — so no data was lost, but the crash meant
+every future publish would hit this every single time. Fixed by shelling
+out via `LrTasks.execute('/bin/rm -f ' .. shellEscape(changesPath))`,
+consistent with how every other subprocess call in this plugin already
+works, rather than relying on Lua's `os` library.
+
 ## 0.12.4 — 2026-07-11 — verify flag-clear row counts, don't just trust rc=0
 
 Root-caused the "seemingly random need-to-be-republish" reports investigated

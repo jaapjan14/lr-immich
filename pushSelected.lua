@@ -50,7 +50,7 @@ local LOG_PATH  = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.4] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.5] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -952,7 +952,10 @@ local function pushSelected()
                                 nEntries, actual, nEntries - actual))
                         end
                     end
-                    os.remove(changesPath)
+                    -- v0.12.5: os.remove doesn't exist in LR's sandboxed
+                    -- Lua — see publishServiceProvider.lua for the crash
+                    -- this caused live. Shell out instead.
+                    LrTasks.execute('/bin/rm -f ' .. shellEscape(changesPath))
                     log(string.format('  deferred flag-clear: %d photo(s) across %d collection(s), %d remoteId remap(s), rc=%d%s',
                         #legacy, nc, #remapped, rc, actual and (', verified=' .. actual) or ''))
                 end)
