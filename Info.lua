@@ -50,7 +50,19 @@ return {
             title = 'Push Selected to Immich',
             file  = 'pushSelected.lua',
         },
+        {
+            -- v0.14.1: seeds the sidecar signature (fingerprint) for every
+            -- already-published photo directly from current catalog
+            -- metadata — zero network calls, zero uploads. Needed because
+            -- running a real publish to "reseed" after the fingerprint
+            -- format changed (v0.14.0) reproduces the exact wasteful churn
+            -- (new UUIDs, Darkroom Last Edited pollution) this feature
+            -- exists to eliminate. See seedFingerprints.lua for the full
+            -- writeup.
+            title = 'Seed Immich Publish Fingerprints (no upload)',
+            file  = 'seedFingerprints.lua',
+        },
     },
 
-    VERSION = { major = 0, minor = 12, revision = 5, build = 0 },
+    VERSION = { major = 0, minor = 14, revision = 9, build = 0 },
 }

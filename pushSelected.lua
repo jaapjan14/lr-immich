@@ -50,7 +50,7 @@ local LOG_PATH  = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.12.5] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.14.9] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end

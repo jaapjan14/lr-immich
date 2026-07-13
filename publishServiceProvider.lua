@@ -25,7 +25,7 @@ local LOG_PATH = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.12.5] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.14.9-diag] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -89,13 +89,25 @@ end
 -- Task #27: narrow trigger blob
 ----------------------------------------------------------------------------
 function provider.metadataThatTriggersRepublish(publishSettings)
+    -- v0.13.0: gps/gpsAltitude removed as triggers. EXIF GPS is stored as
+    -- DMS rational fractions, so every export round-trip loses precision
+    -- below ~6 decimal places versus the catalog's full double-precision
+    -- master value. LR appeared to compare against that lossy round-tripped
+    -- value, so any GPS-tagged photo re-flagged as "Modified" on every
+    -- single publish, forever — confirmed live 2026-07-13 by catching two
+    -- freshly-republished photos immediately re-flagging, both showing
+    -- Immich's stored lat/lon as exactly the catalog value rounded to 6dp.
+    -- GPS still rides inside every exported JPEG on every publish (upload,
+    -- or triggered by any other field below) — this only stops a GPS-only
+    -- delta from auto-queuing a republish by itself. A deliberate GPS-only
+    -- correction can still be pushed manually via pushSelected.lua.
     return {
         default     = false,
         keywords    = true,
         caption     = true,
         title       = true,
-        gps         = true,
-        gpsAltitude = true,
+        gps         = false,
+        gpsAltitude = false,
         dateCreated = true,
     }
 end
@@ -658,13 +670,56 @@ end
 -- caption/GPS/dateCreated edits then take the cheap PATCH path.
 ----------------------------------------------------------------------------
 
+-- A value counts as "effectively empty" if it's nil, or a table whose
+-- every value is (recursively) effectively empty. This is deliberately
+-- recursive/deep, not a shallow next()==nil check — v0.14.5's shallow
+-- version missed a real case found live 2026-07-13: LR's SDK returned
+-- ExtendedToneCurvePV2012={[1]=nil,[2]=nil,[3]=nil,[4]=nil} (a 4-slot
+-- placeholder for an unused tone curve, every slot nil) as a NEW key that
+-- didn't exist in the seeded baseline. Note this can only happen because
+-- getDevelopSettings() returns a non-standard SDK proxy object — verified
+-- a plain Lua table can NEVER produce a nil-valued key via pairs() at all
+-- (assigning t[k]=nil removes the key), so any nil-valued key we see here
+-- is definitely LR's SDK exposing an "unset slot," not real content.
+local function isEffectivelyEmpty(v)
+    if type(v) ~= 'table' then
+        return v == nil
+    end
+    for k, val in pairs(v) do
+        if not isEffectivelyEmpty(val) then
+            return false
+        end
+    end
+    return true
+end
+
 -- Recursively serialize a value into a deterministic string for signature
 -- comparison. Sorts table keys so iteration order can't change the result.
+--
+-- v0.14.5/0.14.6: skip any key that's effectively empty (see
+-- isEffectivelyEmpty above). Confirmed via live diagnostic dumps
+-- 2026-07-13: Lightroom silently adds new placeholder keys to
+-- getDevelopSettings() over time — FilterList={}, LensBlur={}, and
+-- nil-slot tone-curve arrays all seen live — none of them representing
+-- any real edit. Rather than keep blocklisting each newly-discovered
+-- noise key one at a time (that approach is kept available — see
+-- AI_NOISE_KEYS above — for genuinely non-empty noise fields), treat
+-- "key present but carries no real content" the same as "key absent."
+-- This applies at every nesting level, not just top-level, since we have
+-- no guarantee future noise keys will only ever appear there. Genuine
+-- content is unaffected: if a key holds real entries (e.g. an actual
+-- local-adjustment filter, or real tone-curve control points), it's
+-- never effectively empty and still serializes normally either way —
+-- verified with test cases covering both directions before trusting this.
 local function serializeForSig(v)
     local t = type(v)
     if t == 'table' then
         local keys = {}
-        for k in pairs(v) do keys[#keys+1] = tostring(k) end
+        for k in pairs(v) do
+            if not isEffectivelyEmpty(v[k]) then
+                keys[#keys+1] = tostring(k)
+            end
+        end
         table.sort(keys)
         local parts = {}
         for _, k in ipairs(keys) do
@@ -680,26 +735,43 @@ local function serializeForSig(v)
     end
 end
 
--- Compute the publish signature for a photo. If this equals the stored
--- signature from last publish, the rendered JPEG bytes are unchanged —
--- caption/GPS/dateCreated/keywords might have changed but we handle
--- those via the Immich API (metadata PATCH + tag sync) without
--- re-uploading.
+-- Compute the publish fingerprint for a photo. This is now the plugin's
+-- OWN source of truth for "did anything real change since last publish" —
+-- see v0.14.0 below. It folds in every field that matters for a
+-- republish decision: develop settings, keywords, caption, title, GPS,
+-- and capture date.
 --
--- v0.6.0 narrowing: signature is develop-settings-only. v0.5.0 also
--- included the sorted keyword list, forcing a full upload on keyword
--- edits so the new EXIF would land in Immich. v0.6.0 syncs LR keywords
--- to Immich's tag system via the API instead, so keyword changes can
--- take the fast path too.
-local function computeSignature(photo)
-    local develop = photo:getDevelopSettings() or {}
-    return 'D:' .. serializeForSig(develop)
-end
-
+-- v0.6.0 narrowing / v0.10.0 UPLOAD-ONLY: this used to be develop-
+-- settings-only, since routing no longer distinguished metadata-only
+-- vs full-upload republishes (see the REPLACE-path comment below for
+-- why that distinction was removed). v0.14.0 reintroduces a real
+-- comparison — not to route between metadata-only and full-upload
+-- (that path is gone for good, per v0.10.0), but to decide whether to
+-- publish AT ALL, independent of LR's own "Modified" flag.
+--
+-- Why that's necessary: confirmed 2026-07-13 that LR's
+-- metadataThatTriggersRepublish/photoNeedsUpdating mechanism is a
+-- long-standing, Adobe-acknowledged broken SDK feature — it fires
+-- "regardless of plugin configuration settings" (per multiple
+-- Lightroom Queen / Adobe community reports) and gets worse on publish
+-- services that have been through many iterations of plugin code
+-- during development, which describes this service exactly. GPS was
+-- one concrete, verifiable instance (EXIF GPS's lossy DMS-rational
+-- round-trip made LR perpetually see it as "changed" — see
+-- metadataThatTriggersRepublish above) — but even after excluding gps/
+-- gpsAltitude there, LR mass-reflagged nearly the entire library and
+-- kept trickling in more false flags, with zero real field differences
+-- found on every sample checked against Immich (date, caption, keywords
+-- even on a 54-keyword photo, title). That's LR's own internal bug, not
+-- fixable from the plugin side. So: stop trusting LR's flag as signal:
+-- treat it only as "please render a JPEG," and let THIS fingerprint
+-- gate whether anything actually gets sent to Immich.
+--
 -- Get the photo's exportable keyword list — LR resolves containing-
 -- keywords and respects the per-keyword "Include on Export" flag. This
 -- is what would normally land in the JPEG's EXIF on export, so it's the
--- right authority for what tags should be on the Immich asset.
+-- right authority for what tags should be on the Immich asset. Declared
+-- before computeSignature (which calls it) — Lua locals aren't hoisted.
 local function getKeywordList(photo)
     local raw = photo:getFormattedMetadata('keywordTagsForExport') or ''
     local list = {}
@@ -710,6 +782,187 @@ local function getKeywordList(photo)
         end
     end
     return list
+end
+
+-- Adobe's own internal AI-model-version bookkeeping, NOT edit content.
+-- Confirmed 2026-07-13: 4 photos replaced with zero real edits, all
+-- showing the identical +14-char signature delta, all with hasAIMasks=0
+-- (no AI feature in use at all) — traced via Adobe_imageDevelopSettings
+-- to aiEditStatus/aiUpdateRequiredStatus, which Lightroom appears to
+-- silently write as it renders a photo in the grid, unrelated to any
+-- user edit or to how the photo actually looks. Same class of bug as
+-- GPS: a field LR churns on its own that we were watching too closely.
+-- Deliberately NOT stripping hasAIMasks/hasMasks/hasLensBlur — those are
+-- real "does this photo have X" state, not status/version noise; if a
+-- mask is genuinely added or removed, that should still trigger REPLACE.
+local AI_NOISE_KEYS = { aiEditStatus = true, aiUpdateRequiredStatus = true }
+
+local function stripAiNoiseKeys(develop)
+    local out = {}
+    for k, v in pairs(develop) do
+        if not AI_NOISE_KEYS[k] then
+            out[k] = v
+        end
+    end
+    return out
+end
+
+-- GPS is rounded to 6 decimal places — the same precision EXIF's lossy
+-- DMS-rational format round-trips to anyway (confirmed against Immich's
+-- stored values), so this check doesn't reinvent that same rounding
+-- trap as a NEW false-positive source.
+local function computeSignature(photo)
+    local develop = stripAiNoiseKeys(photo:getDevelopSettings() or {})
+    local kws = getKeywordList(photo)
+    table.sort(kws)
+    local caption = photo:getFormattedMetadata('caption') or ''
+    local title = photo:getFormattedMetadata('title') or ''
+    local gpsStr = 'none'
+    local gps = photo:getRawMetadata('gps')
+    if gps and gps.latitude and gps.longitude then
+        gpsStr = string.format('%.6f,%.6f', gps.latitude, gps.longitude)
+    end
+    local dateCreated = photo:getRawMetadata('dateTimeOriginal')
+    return 'D:' .. serializeForSig(develop)
+        .. '|K:' .. table.concat(kws, ',')
+        .. '|C:' .. tostring(caption)
+        .. '|T:' .. tostring(title)
+        .. '|G:' .. gpsStr
+        .. '|DT:' .. tostring(dateCreated)
+end
+
+-- A signature computed before v0.14.0 is pure 'D:' + serialized develop
+-- settings — no pipe characters at all (serializeForSig only emits
+-- {...}/,/= for tables). '|DT:' can only appear in the current format, so
+-- its presence is a safe, cheap marker for "this baseline is trustworthy
+-- and comparable to a freshly-computed currentSig." Anything else (nil,
+-- empty, or old-format) must NOT be treated as a confident mismatch —
+-- that was v0.14.0's real bug (see the v0.14.1 CHANGELOG entry): treating
+-- "no comparable baseline" the same as "confirmed different" forced every
+-- pre-v0.14.0 photo through a real REPLACE just to establish one, which
+-- is exactly the wasteful churn this whole feature exists to eliminate.
+local function isNewFormatSignature(sig)
+    return sig ~= nil and sig ~= '' and sig:find('|DT:', 1, true) ~= nil
+end
+
+----------------------------------------------------------------------------
+-- v0.14.1: live Immich fallback check.
+--
+-- Used ONLY when there's no trustworthy local signature (missing or
+-- old-format) — never on the fast local-match path, so this network cost
+-- is paid only for genuinely ambiguous photos, not every publish. Fetches
+-- what Immich currently has stored and compares it directly against LR's
+-- live values for the fields Immich can actually tell us about: keywords,
+-- caption, GPS, and capture date. Title and develop settings are NOT
+-- checked here — Immich has no title field at all (it only lives in
+-- Darkroom's separate titles.json), and develop settings never leave LR.
+-- That's an acceptable gap: LR's own declared metadataThatTriggersRepublish
+-- means develop-only changes never reach this code path in the first
+-- place, and any photo with a genuine title/keyword/caption/date/GPS edit
+-- that's happened SINCE this baseline was last confirmed would already
+-- have failed the local-signature check first (case 3 in the design, not
+-- this fallback) — this path only runs when we have NO local baseline to
+-- compare against at all.
+----------------------------------------------------------------------------
+
+-- Parse an Immich ISO8601 UTC datetime string (e.g.
+-- "2026-04-19T21:31:38.060Z") into the same Cocoa-timestamp space LR's own
+-- getRawMetadata('dateTimeOriginal') already returns, so the two can be
+-- compared as plain numbers with a tolerance — NOT as formatted strings.
+-- Comparing formatted strings was the exact mistake that caused the GPS
+-- false-positive loop this whole investigation started from (see
+-- metadataThatTriggersRepublish's comment) — don't reinvent it here for
+-- dates. LrDate.timeFromComponents's 7th arg is SECONDS offset from UTC
+-- (Adobe's own 1.3 SDK docs originally said hours — verified via later
+-- corrections before relying on it). Passing 0 forces UTC interpretation,
+-- which is safe because every dateTimeOriginal this plugin has ever
+-- observed from Immich carries a +00/Z offset.
+local function immichDateToCocoa(isoStr)
+    if not isoStr then return nil end
+    local y, mo, d, h, mi, s = isoStr:match('(%d+)-(%d+)-(%d+)[T ](%d+):(%d+):([%d%.]+)')
+    if not y then return nil end
+    return LrDate.timeFromComponents(tonumber(y), tonumber(mo), tonumber(d),
+        tonumber(h), tonumber(mi), tonumber(s), 0)
+end
+
+-- GET /api/assets/{id} and extract just the fields we can compare.
+-- Returns (fieldsTable, nil) on success, (nil, errMsg) on any failure —
+-- callers must treat a failure as "can't verify" and fail safe to REPLACE,
+-- same as every other ambiguous-network-result case in this file.
+local function fetchImmichLiveFields(baseUrl, apiKey, remoteId)
+    local status, body = curlJson('GET', baseUrl .. '/api/assets/' .. remoteId, apiKey, nil)
+    if status ~= 200 or not body or body == '' then
+        return nil, 'HTTP ' .. tostring(status)
+    end
+
+    local keywords = {}
+    local tagsBlock = body:match('"tags"%s*:%s*(%b[])')
+    if tagsBlock then
+        for name in tagsBlock:gmatch('"value"%s*:%s*"([^"]*)"') do
+            keywords[#keywords + 1] = name:lower()
+        end
+    end
+    table.sort(keywords)
+
+    local exifBlock = body:match('"exifInfo"%s*:%s*(%b{})') or ''
+    local description = exifBlock:match('"description"%s*:%s*"(.-)"') or ''
+    local lat = tonumber(exifBlock:match('"latitude"%s*:%s*([%-%d%.]+)'))
+    local lon = tonumber(exifBlock:match('"longitude"%s*:%s*([%-%d%.]+)'))
+    local dateIso = exifBlock:match('"dateTimeOriginal"%s*:%s*"([^"]+)"')
+
+    return {
+        keywords    = keywords,
+        description = description,
+        lat         = lat,
+        lon         = lon,
+        dateCocoa   = immichDateToCocoa(dateIso),
+    }, nil
+end
+
+-- Compare LR's live values against Immich's current stored state. Returns
+-- (true, nil) on a confident match, (false, reason) on any real
+-- difference. Tolerances deliberately mirror computeSignature's: GPS at
+-- 6dp (the same precision EXIF's lossy rational format round-trips to —
+-- see v0.13.0), date within 60s (generous enough to absorb any parsing
+-- slop, tight enough that no real capture-date edit — always off by
+-- minutes/hours/days at minimum — could slip through).
+local function liveStateMatches(photo, immichState)
+    local lrKws = getKeywordList(photo)
+    for i, k in ipairs(lrKws) do lrKws[i] = k:lower() end
+    table.sort(lrKws)
+    if table.concat(lrKws, ',') ~= table.concat(immichState.keywords, ',') then
+        return false, 'keywords differ'
+    end
+
+    local lrCaption = (photo:getFormattedMetadata('caption') or ''):gsub('^%s+', ''):gsub('%s+$', '')
+    local immichCaption = (immichState.description or ''):gsub('^%s+', ''):gsub('%s+$', '')
+    if lrCaption ~= immichCaption then
+        return false, 'caption differs'
+    end
+
+    local lrGps = photo:getRawMetadata('gps')
+    local lrHasGps = lrGps and lrGps.latitude and lrGps.longitude
+    local immichHasGps = immichState.lat and immichState.lon
+    if (lrHasGps and not immichHasGps) or (immichHasGps and not lrHasGps) then
+        return false, 'gps presence differs'
+    end
+    if lrHasGps and immichHasGps then
+        if string.format('%.6f', lrGps.latitude) ~= string.format('%.6f', immichState.lat)
+           or string.format('%.6f', lrGps.longitude) ~= string.format('%.6f', immichState.lon) then
+            return false, 'gps differs'
+        end
+    end
+
+    local lrDate = photo:getRawMetadata('dateTimeOriginal')
+    if lrDate and immichState.dateCocoa then
+        if math.abs(lrDate - immichState.dateCocoa) > 60 then
+            return false, 'date differs'
+        end
+    elseif (lrDate and not immichState.dateCocoa) or (immichState.dateCocoa and not lrDate) then
+        return false, 'date presence differs'
+    end
+
+    return true, nil
 end
 
 -- Minimal JSON-string escape. Caption/title strings are UTF-8 already and
@@ -1207,7 +1460,7 @@ function provider.processRenderedPhotos(functionContext, exportContext)
     -- Photos to Re-Publish" grouping and lies about state until restart — the
     -- bezel is the user's only reliable signal that the publish actually went
     -- through.
-    local cnMeta, cnReplace, cnUpload, cnFail = 0, 0, 0, 0
+    local cnSkip, cnReplace, cnUpload, cnFail = 0, 0, 0, 0
 
     -- Fetch Immich's full tag list once at publish start. syncTags reuses
     -- this cache and updates it whenever it creates a new tag. Saves one
@@ -1403,14 +1656,63 @@ function provider.processRenderedPhotos(functionContext, exportContext)
             -- setPropertyForPlugin, which hit SQLITE_BUSY_SNAPSHOT 517
             -- when LR's connection had a stale snapshot from our prior
             -- sqlite3 flag-clear.
-            local currentSig, storedSig
+            -- sigMatch/needsLiveCheck are declared here (not inside the
+            -- if-block) so they're visible to the routing decision below.
+            local currentSig, storedSig, sigMatch, needsLiveCheck
             if photo and remoteId and remoteId ~= '' then
                 currentSig = computeSignature(photo)
                 storedSig  = getSignature(photoId)
-                local sigMatch = (storedSig ~= nil and storedSig ~= '' and storedSig == currentSig)
-                log(string.format('    signature: stored=%s current_len=%d match=%s',
-                    storedSig and ('len=' .. #storedSig) or 'nil',
-                    #currentSig, tostring(sigMatch)))
+                if isNewFormatSignature(storedSig) then
+                    sigMatch = (storedSig == currentSig)
+                    log(string.format('    signature: stored=len=%d current_len=%d match=%s',
+                        #storedSig, #currentSig, tostring(sigMatch)))
+                    -- TEMPORARY 2026-07-13 diagnostic: dump both full
+                    -- signatures on any mismatch so the exact differing
+                    -- key can be found by diffing, instead of guessing
+                    -- from length deltas again. Remove once root-caused.
+                    if not sigMatch then
+                        local df = io.open('/tmp/lr-immich-sigdiff.log', 'a')
+                        if df then
+                            df:write('=== ' .. os.date('%Y-%m-%d %H:%M:%S') .. ' photoId=' .. tostring(photoId) .. ' ===\n')
+                            df:write('STORED:  ' .. storedSig .. '\n')
+                            df:write('CURRENT: ' .. currentSig .. '\n\n')
+                            df:close()
+                        end
+                    end
+                else
+                    -- v0.14.1: no trustworthy local baseline (missing, or a
+                    -- pre-v0.14.0 develop-only signature that can never
+                    -- match the current format). Do NOT treat this as a
+                    -- confirmed mismatch — that was v0.14.0's actual bug
+                    -- (see CHANGELOG). Fall through to the live Immich
+                    -- check below instead of assuming REPLACE is needed.
+                    sigMatch = false
+                    needsLiveCheck = true
+                    log(string.format('    signature: %s — no local baseline, will try live Immich check',
+                        storedSig and 'old-format' or 'missing'))
+                end
+            end
+
+            -- v0.14.1: only reached when there's no local baseline to trust.
+            -- Ask Immich what it currently has and compare directly against
+            -- LR's live values — if they already match, LR's flag (or our
+            -- missing record) was the false signal, not a real edit. Any
+            -- failure to verify (network error, mismatch) fails safe to the
+            -- normal REPLACE path below.
+            local skipViaLiveCheck = false
+            if needsLiveCheck and remoteId and remoteId ~= '' then
+                local immichState, ferr = fetchImmichLiveFields(baseUrl, apiKey, remoteId)
+                if immichState then
+                    local matches, reason = liveStateMatches(photo, immichState)
+                    if matches then
+                        skipViaLiveCheck = true
+                        log('    live Immich check: MATCH — nothing real changed')
+                    else
+                        log('    live Immich check: mismatch (' .. tostring(reason) .. ') — proceeding to REPLACE')
+                    end
+                else
+                    log('    live Immich check: could not verify (' .. tostring(ferr) .. ') — proceeding to REPLACE (fail-safe)')
+                end
             end
 
             -- UPLOAD-NEW: first-time send, AND the self-heal fallback when a
@@ -1444,7 +1746,37 @@ function provider.processRenderedPhotos(functionContext, exportContext)
                 end
             end
 
-            if remoteId and remoteId ~= '' then
+            if remoteId and remoteId ~= '' and (sigMatch or skipViaLiveCheck) then
+                -- v0.14.0/v0.14.1 SKIP path: either our own local
+                -- fingerprint, or (when no local baseline existed) a live
+                -- check against Immich's actual current state, confirms
+                -- nothing that matters actually changed — so LR flagged
+                -- this photo spuriously (see computeSignature's comment for
+                -- the full root-cause writeup — this is a confirmed,
+                -- long-standing Adobe SDK bug, not something fixable in LR
+                -- itself). Skip Immich entirely: no upload, no new UUID, no
+                -- Darkroom remap. Still must acknowledge the rendition so
+                -- it doesn't sit unacknowledged, and still queue the real
+                -- flag-clear — recordPublishedPhotoId alone does NOT
+                -- reliably clear photoNeedsUpdating for these fallback-
+                -- lookup rows (SDK gotcha #4), the deferred/verified
+                -- sqlite3 UPDATE below is what actually does that.
+                log('    → SKIP (' .. (sigMatch and 'fingerprint unchanged' or 'verified via live Immich check')
+                    .. ', LR flagged spuriously): remoteId=' .. remoteId)
+                rendition:recordPublishedPhotoId(remoteId)
+                rendition:recordPublishedPhotoUrl(baseUrl .. '/photos/' .. remoteId)
+                if photoId then
+                    clearedPhotoIds[#clearedPhotoIds + 1] = photoId
+                    if skipViaLiveCheck then
+                        -- Seed the local baseline now that it's confirmed
+                        -- correct, so future publishes skip instantly with
+                        -- no network call needed.
+                        setSignature(photoId, currentSig)
+                        sigsSetCount = sigsSetCount + 1
+                    end
+                end
+                cnSkip = cnSkip + 1
+            elseif remoteId and remoteId ~= '' then
                 -- v0.10.0 UPLOAD-ONLY: any republish re-uploads the rendered
                 -- JPEG bytes via REPLACE. There is no longer a metadata-only
                 -- PATCH path — the old PUT /api/assets/{id} + tag-sync APIs each
@@ -1452,10 +1784,9 @@ function provider.processRenderedPhotos(functionContext, exportContext)
                 -- read in PREFERENCE to the embedded JPEG (corrupting dates →
                 -- midnight and dropping tags). Now ALL metadata (date/caption/
                 -- GPS/keywords) rides inside the JPEG and Immich extracts it on
-                -- upload with zero sidecar writes. The signature compare is gone
-                -- from routing: if LR flagged it for republish, the bytes changed,
-                -- so re-upload. (currentSig/storedSig still computed above; only
-                -- used now to refresh the stored signature for bookkeeping.)
+                -- upload with zero sidecar writes. (currentSig/storedSig are
+                -- used above to decide the SKIP branch; this branch means the
+                -- fingerprint DID change, so re-upload for real.)
                 if serverMajor and serverMajor >= 3 then
                     -- v3 REPLACE: PUT /assets/{id}/original is gone — upload
                     -- new + copyAsset + delete-old (replaceViaCopy). The
@@ -1618,23 +1949,21 @@ function provider.processRenderedPhotos(functionContext, exportContext)
 
     progressScope:done()
 
-    -- End-of-run summary. Bezel for any normal completion (transient toast
-    -- in LR's UI); modal dialog when there were failures so the user can't
-    -- miss them.
+    -- End-of-run summary. v0.14.9: switched from a transient bezel to an
+    -- always-shown modal — the bezel (even at its 10s max) was easy to
+    -- miss during a big batch when attention is on the grid finishing,
+    -- not the bezel corner. A modal requires an explicit click, so it
+    -- can't be missed, at the cost of interrupting every publish (a
+    -- deliberate tradeoff while this plugin's routing is under active
+    -- scrutiny — worth revisiting if it becomes annoying for routine use).
     local parts = {}
-    if cnMeta    > 0 then parts[#parts+1] = string.format('%d metadata', cnMeta) end
+    if cnSkip    > 0 then parts[#parts+1] = string.format('%d skipped (unchanged)', cnSkip) end
     if cnReplace > 0 then parts[#parts+1] = string.format('%d replaced', cnReplace) end
     if cnUpload  > 0 then parts[#parts+1] = string.format('%d new',      cnUpload) end
     local summary = #parts > 0 and table.concat(parts, ' · ') or 'nothing published'
     if cnFail > 0 then summary = summary .. string.format(' · %d FAILED', cnFail) end
     log('Summary: ' .. summary)
-    LrDialogs.showBezel('lr-immich ✓ ' .. summary, 5)
-    if cnFail > 0 then
-        LrDialogs.message('lr-immich',
-            string.format('%d photo(s) failed to publish. Check the log for details:\n%s',
-                cnFail, LOG_PATH),
-            'warning')
-    end
+    LrDialogs.message('lr-immich', summary, cnFail > 0 and 'warning' or 'info')
 end
 
 ----------------------------------------------------------------------------

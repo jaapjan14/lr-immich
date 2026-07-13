@@ -1,5 +1,278 @@
 # lr-immich changelog
 
+## 0.14.9-diag — 2026-07-13 — end-of-run summary is now a modal, not a bezel
+
+The transient bezel (even at its 10s max) was easy to miss during a big
+batch — attention's on the grid finishing, not the bezel corner.
+Switched to `LrDialogs.message()`: requires an explicit click, so the
+skipped/replaced/new/failed tally can't be missed. Deliberate tradeoff:
+interrupts every publish now, not just failures. Worth revisiting once
+this plugin's routing isn't under active scrutiny — for routine daily
+use a silent log-only summary (or the old bezel) is probably nicer.
+
+## 0.14.8-diag — 2026-07-13 — fix v0.14.7's own bezel crash
+
+v0.14.7's 15s bezel duration threw "Can't update this collection" /
+"fade delay must be a number of seconds between 0 and 10, or nil" on
+every single publish — `LrDialogs.showBezel` only accepts 0-10. Crash
+was cosmetic only (it fires after flag-clear scheduling and signature
+flush both already completed, and the deferred flag-clear still ran and
+verified correctly afterward — confirmed via log), but still an ugly
+error dialog every time. Capped at 10, the actual max.
+
+## 0.14.7-diag — 2026-07-13 — end-of-run bezel: 5s → 15s
+
+Small UX fix: the completion bezel ("N skipped · N replaced · ...") was
+dismissing before it could actually be read, especially on a large batch
+where attention is on the grid finishing, not the bezel corner. No
+routing/logic changes — diagnostic dump stays active pending further
+real-world browsing to confirm v0.14.6 fully closed the develop-settings
+noise gap.
+
+## 0.14.6-diag — 2026-07-13 — deep "effectively empty" check (v0.14.5's shallow one missed a case)
+
+Caught live: one photo replaced with confirmed zero real edits, delta
+traced via the diagnostic dump to two NEW keys —
+`ExtendedToneCurvePV2012`/`...Blue`/`...Green`/`...Red` — each a 4-slot
+table where every value is `nil`: `{[1]=nil,[2]=nil,[3]=nil,[4]=nil}`.
+v0.14.5's `next(val)==nil` check only catches tables with zero entries;
+it doesn't catch a table that has entries whose values are all nil.
+
+Verified this can only be an LR SDK quirk, not something achievable in
+plain Lua: confirmed via a direct test that a real Lua table can NEVER
+produce a nil-valued key through `pairs()` at all (`t[k]=nil` removes
+the key rather than storing nil) — so `getDevelopSettings()` must be
+returning a non-standard proxy object that reports these "slots" as
+present-but-unset. Same non-edit noise category as before, different
+shape.
+
+Replaced the shallow check with `isEffectivelyEmpty()` — recursive: a
+value is effectively empty if it's nil, or a table whose every value is
+(recursively) effectively empty. Verified against 7 test cases before
+trusting it (all 5 from v0.14.5 plus 2 new: nil-slot tone-curve arrays
+appearing is ignored, but real curve control points — actual numbers,
+not nil — are still correctly detected as a real change).
+
+Fixed the one photo caught by this the same way as all the others —
+`updatedAt` reset to `createdAt` in Immich's Postgres.
+
+Diagnostic dump to `/tmp/lr-immich-sigdiff.log` stays active — this is
+now the second time it's paid for itself by catching an otherwise-
+invisible false positive with concrete evidence instead of a guess.
+
+## 0.14.5-diag — 2026-07-13 — ignore empty-table placeholder keys in develop settings
+
+Root cause of the 35-photo false-replace batch, found via the v0.14.4
+diagnostic dump: `CURRENT` had a `FilterList={}` key that simply didn't
+exist in the seeded `STORED` baseline — an empty table, no real filter
+content, appearing on its own. Same category as v0.14.3's `aiEditStatus`
+fix but a different key, confirming this is a pattern (Lightroom's SDK
+silently introducing placeholder keys into `getDevelopSettings()` over
+time, unrelated to any real edit) rather than a one-off.
+
+Rather than keep blocklisting each newly-discovered noise key by name
+(that approach — `AI_NOISE_KEYS` — stays available for genuinely
+non-empty noise fields if one turns up), `serializeForSig()` in both
+`publishServiceProvider.lua` and `seedFingerprints.lua` now skips any key
+whose value is an empty table, at any nesting depth, treating "present
+but empty" the same as "absent." Verified with 5 functional test cases
+before trusting it: an empty noise key appearing is correctly ignored;
+real filter content appearing is still detected; real content being
+cleared to empty is still detected (not silently swallowed); a genuine
+numeric edit is still detected; and a nested (non-top-level) empty noise
+key is also correctly ignored.
+
+The diagnostic dump to `/tmp/lr-immich-sigdiff.log` (added in v0.14.4)
+stays in place for now while testing continues, in case another noise
+pattern surfaces that this doesn't catch.
+
+Also fixed the 35 photos wrongly replaced by this bug the same way as
+the earlier 72 and 4 — reset `updatedAt` to `createdAt` in Immich's
+Postgres via the same transactional trigger-disable/update/re-enable
+approach, so they drop back out of Darkroom's Last Edited sort.
+
+## 0.14.4-diag — 2026-07-13 — temporary diagnostic build, DO NOT SHIP
+
+v0.14.3's AI-status fix wasn't the whole story: caught a photo replaced
+with confirmed zero real edits, showing the same +14-char signature
+delta as before, EVEN AFTER the fix and a fresh reseed —
+`aiEditStatus`/`aiUpdateRequiredStatus` confirmed unchanged for this
+photo. Either the strip isn't matching the SDK's real key names, or
+there's a second field with the same footprint. Added a temporary dump
+to `/tmp/lr-immich-sigdiff.log` on any mismatch — writes both full
+signature strings so the exact differing key can be diffed directly
+instead of guessed from length again. Remove this block once root-caused
+and folded into a real fix.
+
+## 0.14.3 — 2026-07-13 — exclude Lightroom's own AI-status noise from the fingerprint
+
+Caught live during real-world testing of v0.14.2: 4 photos replaced with
+zero real edits, all showing an identical +14-char signature delta, all
+with `hasAIMasks=0` (no AI feature in use on any of them at all).
+Traced via direct catalog query to `Adobe_imageDevelopSettings
+.aiEditStatus`/`.aiUpdateRequiredStatus` — internal Lightroom bookkeeping
+that appears to get silently written just from rendering a photo in the
+grid, completely unrelated to any user edit or to how the photo actually
+looks. Same class of bug as v0.13.0's GPS fix: a field Lightroom churns
+on its own that the fingerprint was watching too closely.
+
+`computeSignature()` (both `publishServiceProvider.lua` and
+`seedFingerprints.lua` — kept in lockstep) now strips `aiEditStatus` and
+`aiUpdateRequiredStatus` from the develop-settings table before hashing.
+Deliberately NOT stripping `hasAIMasks`/`hasMasks`/`hasLensBlur` — those
+are real "does this photo have X" state; a genuine mask add/remove should
+still trigger a real REPLACE. Re-running `seedFingerprints.lua` after
+this update is recommended so the sidecar reflects signatures computed
+under the corrected (AI-noise-free) formula.
+
+## 0.14.2 — 2026-07-13 — live Immich fallback check when no local baseline exists
+
+Closes the remaining gap in v0.14.0/0.14.1: `seedFingerprints.lua` covers
+the bulk one-time backfill, but there was still no answer for any photo
+that reaches `processRenderedPhotos` with a missing or old-format local
+signature through some other path (sidecar loss, a fresh install, any
+future format change) — that case still fell straight through to a real
+REPLACE, same wasteful churn as before.
+
+Added a live fallback: when the local signature can't be trusted,
+`processRenderedPhotos` now does one `GET /api/assets/{id}` and compares
+Immich's actual current state directly against LR's live values —
+keywords (case-insensitive set), caption (trimmed), GPS (6dp, same
+tolerance as v0.13.0), and capture date (~60s tolerance, converted via
+`LrDate.timeFromComponents` into the same Cocoa-timestamp space as LR's
+own metadata rather than comparing formatted strings — comparing
+formatted date strings would have reintroduced the exact precision
+mismatch that caused the original GPS bug). Title and develop settings
+are deliberately NOT checked this way — Immich has no title field at all,
+and develop settings never leave LR — but that's an acceptable gap: LR's
+own declared `metadataThatTriggersRepublish` means develop-only changes
+never reach this code path, and a genuine title/keyword/caption/date/GPS
+edit would already show up as a real LOCAL signature mismatch (checked
+first, before this fallback ever runs).
+
+On a confirmed match: skip the upload entirely (same as the local-match
+path) and seed the local signature from this now-verified state, so
+future checks are instant again with no network call. On any mismatch,
+or if the live check itself can't be completed (network error, timeout),
+fail safe and proceed to the normal REPLACE path — never silently assume
+"unchanged" without either a trustworthy local record or a live
+confirmation.
+
+Added `isNewFormatSignature()` — checks for the `|DT:` marker (only
+present in the current fingerprint format; a pre-v0.14.0 develop-only
+signature can never contain a pipe character) — so an old-format
+signature is treated as "no baseline, try the live check" rather than "a
+confirmed mismatch." That distinction was v0.14.0's actual bug.
+
+## 0.14.1 — 2026-07-13 — seed fingerprints WITHOUT publishing (fixes v0.14.0's real flaw)
+
+v0.14.0 shipped the SKIP logic but had no way to populate the new
+fingerprint format for the ~3,660 photos published before it existed,
+other than running an actual publish to "reseed" — which was tested live
+and immediately reproduced the exact problem this feature exists to
+solve: 72 photos with zero real changes got fully replaced (new UUIDs)
+and landed at the top of Darkroom's Last Edited sort. Correctly called
+out: that's not a fix, it's the same failure relocated to install time.
+
+Added `seedFingerprints.lua` (Library → Plug-in Extras → Seed Immich
+Publish Fingerprints), a new menu action that computes the same
+fingerprint `processRenderedPhotos` would and writes it straight into
+the sidecar for every already-published photo — using only local LR
+catalog metadata, zero HTTP calls, zero uploads. It doesn't verify
+anything against Immich (the whole premise of the false-flag
+investigation this CHANGELOG documents is that nothing on Immich needs
+correcting), it just records current-state-as-baseline the way it would
+have been recorded all along had this fingerprint format existed since
+v0.10.0.
+
+Run once after upgrading (or whenever `computeSignature`'s shape changes
+again). After that, LR's next spurious "Modified" flag on any of those
+photos should hit the SKIP path in `processRenderedPhotos` directly —
+no REPLACE, no new UUID, no Darkroom pollution — instead of needing a
+real publish to establish the baseline first.
+
+## 0.14.0 — 2026-07-13 — stop trusting LR's "Modified" flag; supersede it with our own fingerprint
+
+Follow-up to v0.13.0. After shipping that GPS fix, LR mass-reflagged
+nearly the entire library ("Processing Updated Publish Criteria") and
+kept trickling in more false "Modified" entries as photos got browsed —
+with zero real field differences found on every sample checked against
+Immich (date, caption, keywords even on a 54-keyword photo, title all
+ruled out). Cross-referenced against Lightroom Queen / Adobe community
+threads: `metadataThatTriggersRepublish`/`photoNeedsUpdating` is a
+long-standing, Adobe-acknowledged broken SDK mechanism that fires
+"regardless of plugin configuration settings," and gets worse on
+publish services that have been through many iterations of plugin code
+during development — which describes this service exactly (v0.1.0 →
+v0.14.0, this exact function changed multiple times). Adobe's own
+documented workaround (delete and recreate the publish service) was
+rejected — it requires re-associating ~3,660 existing remoteIds via
+direct SQL to avoid a full re-upload, the same class of operation that
+made LR declare the catalog "corrupt, cannot be used until repaired" on
+2026-05-26.
+
+Decided not to keep fighting LR's internal bug and instead make it
+harmless: treat LR's "Modified" flag as meaning only "please render a
+JPEG," nothing more, and let the plugin's own fingerprint be the real
+source of truth for whether a republish should actually happen.
+
+`computeSignature()` (previously develop-settings-only, unused for
+routing since v0.10.0's UPLOAD-ONLY rework) now folds in keywords,
+caption, title, GPS (rounded to 6dp — the same precision EXIF's lossy
+DMS-rational format round-trips to anyway, so this doesn't reinvent the
+v0.13.0 rounding trap), and capture date. `processRenderedPhotos` now
+has a real SKIP branch ahead of the REPLACE path: if the current
+fingerprint matches what was recorded at the last successful publish,
+skip Immich entirely — no upload, no new UUID, no Darkroom remap — call
+`recordPublishedPhotoId`/`recordPublishedPhotoUrl` to keep the rendition
+from sitting unacknowledged, and queue the same deferred, row-count-
+verified sqlite3 flag-clear every other path already uses (per SDK
+gotcha #4, `recordPublishedPhotoId` alone doesn't reliably clear
+`photoNeedsUpdating` for these fallback-lookup rows — the sqlite3
+UPDATE is what actually does that). Genuine changes still take the
+existing REPLACE/upload-new paths unchanged.
+
+Net effect: LR's "Modified Photos to Re-Publish" badge may keep
+producing false entries forever (can't fix Adobe's bug from here) — but
+hitting Publish on a mixed or even fully-spurious batch is now safe
+either way. End-of-run summary bezel gained a "N skipped (unchanged)"
+count (repurposed the long-dead `cnMeta` counter, unused since the
+v0.10.0 metadata-only-PATCH removal).
+
+## 0.13.0 — 2026-07-13 — stop GPS from perpetually re-flagging photos as Modified
+
+Root-caused the "LR flags photos as Modified even though nothing was
+edited" complaint — turns out this predates the 2026-07-06 batch-miss
+entirely and has been happening since near the plugin's inception.
+
+Caught it live: watched the catalog for `photoNeedsUpdating` flips while
+browsing, and the exact photo that had republished cleanly 28 minutes
+earlier (`fb51bd55-...`) re-flagged again on its own. A second, unrelated
+photo (different file type — `.jpg` vs the first's `.psd`, ruling out a
+file-type-specific cause) did the same. Both times, Immich's stored
+lat/lon was exactly the catalog's full-precision GPS value rounded to 6
+decimal places (e.g. catalog `47.6322083333333` → Immich `47.632208`).
+
+Root cause: EXIF GPS is stored as DMS rational fractions, not raw
+decimal floats. Every publish exports a fresh JPEG, and that export
+necessarily round-trips GPS through the lossy rational format. LR's own
+`metadataThatTriggersRepublish` comparison for `gps` appears to check
+the live catalog value against that round-tripped (lossy) value — which
+can never match bit-for-bit, so any GPS-tagged photo re-triggers `gps`
+on literally every publish, forever. Since GPS gets injected once per
+photo via the film-scan pipeline and is rarely touched again, this was
+pure noise — but it became sharply visible once Darkroom Log's new
+"Last Edited" sort started surfacing every one of these spurious
+republishes as a fresh "edit."
+
+Fix: `gps` and `gpsAltitude` set to `false` in
+`metadataThatTriggersRepublish` (publishServiceProvider.lua). GPS is
+unaffected otherwise — it still rides inside every exported JPEG on
+every publish (upload, or triggered by keywords/caption/title/date); this
+only stops a GPS-only delta from auto-queuing a republish by itself. A
+deliberate GPS-only correction can still be pushed manually via
+`pushSelected.lua`.
+
 ## 0.12.5 — 2026-07-11 — fix a live crash in v0.12.4's own cleanup code
 
 Found live within hours of shipping v0.12.4: `os.remove(changesPath)` —
