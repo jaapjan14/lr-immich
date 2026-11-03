@@ -62,7 +62,18 @@ return {
             title = 'Seed Immich Publish Fingerprints (no upload)',
             file  = 'seedFingerprints.lua',
         },
+        {
+            -- v0.15.0: the reverse direction — pull title (and, from
+            -- v0.16.0, tags) for the selected photos FROM Darkroom Log's
+            -- Library tab back INTO the LR catalog. LR has no push-receiver
+            -- API, so this is a manual pull, not anything automatic. This
+            -- plugin's first-ever catalog write — see pullFromDarkroom.lua
+            -- for the full risk writeup and why it's scoped to selected
+            -- photos only.
+            title = 'Pull Titles & Tags from Darkroom',
+            file  = 'pullFromDarkroom.lua',
+        },
     },
 
-    VERSION = { major = 0, minor = 14, revision = 9, build = 0 },
+    VERSION = { major = 0, minor = 16, revision = 1, build = 0 },
 }

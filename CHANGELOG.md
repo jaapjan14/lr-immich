@@ -1,5 +1,133 @@
 # lr-immich changelog
 
+## 0.16.1 — 2026-11-02 — Failed replace no longer leaves a duplicate in Immich
+
+On Immich v3 the REPLACE path has three steps: upload the new render, then
+`PUT /api/assets/copy` (old → new), then delete the old asset. If the copy step
+failed, the new upload was left live with nothing in LR pointing at it. The
+retry then uploaded *another* new asset, so the first one stayed behind as a
+visible duplicate. Case: 2026-11-02 07:19, `2026-11-01_003_mamiya7` ("Load
+Limit"), copyAsset `HTTP 0: The network connection was lost` → orphan
+`6ef2d70a`. The 07:22 retry succeeded as `2bccdff1`. The orphan was trashed by hand.
+
+Fix (`replaceViaCopy` in both `publishServiceProvider.lua` and
+`pushSelected.lua`): when the copy fails, trash the new upload
+(`DELETE /api/assets`, `force:false`, so it stays recoverable) before returning the
+failure. This is safe whatever the copy actually did on the server: copyAsset
+only adds to the target, and LR's remoteId still points to the untouched old
+asset. If the rollback delete also fails, the error says so and names the
+orphan UUID for manual cleanup. The old asset is still never deleted on a
+failed copy.
+
+Log tags bumped `v0.14.9` → `v0.16.1` (they had not been bumped for 0.15.0/0.16.0),
+so the log shows which version LR has actually loaded.
+
+## 0.16.0 — 2026-08-10 — Pull from Darkroom now also pulls tags (first-ever keyword write)
+
+Extends v0.15.0's title-only pull to also mirror tags: for each selected
+photo, `pullFromDarkroom.lua` now fetches the asset's LIVE tags straight
+from Immich (`GET /api/assets/{remoteId}`, same parse logic
+`publishServiceProvider.lua`'s `syncTags` already uses) and diffs them
+against the photo's current LR keywords — tags on Immich but missing in LR
+get added via `photo:addKeyword()`, keywords in LR but missing from
+Immich's tag list get removed via `photo:removeKeyword()`, inside the same
+per-photo `withWriteAccessDo` transaction as the title write. No new
+Darkroom server endpoint needed — Immich is already the write target for
+Darkroom's new Library-tab tag editor (`/api/library-tags/:id/add|remove`),
+so it's already the correct thing to pull from directly.
+
+This is a full MIRROR, same semantics as the LR→Immich publish direction,
+just inverted — meaning an LR keyword added since the photo's last publish
+(so Immich doesn't have it yet) WILL get removed by this pull, since
+Immich's current tag list is treated as ground truth. Publish before
+pulling if that ordering matters for a specific photo. Documented in this
+file's header rather than solved with extra logic — the LR→Immich
+direction already accepts the same shape of risk and has for months
+without incident.
+
+**First-ever `catalog:createKeyword()`/`addKeyword()`/`removeKeyword()`
+calls in this codebase** — verified `createKeyword(name, synonyms,
+includeOnExport, parent, returnExisting)`'s signature and, critically, its
+`returnExisting=true` idempotency behavior (returns the existing keyword
+instead of erroring or duplicating) against the SDK reference before
+shipping, since there was zero prior precedent to check it against here.
+
+Also reseeds the photo's entry in the fingerprint sidecar
+(`signatures.lua`) after every successful write, reusing
+`seedFingerprints.lua`'s exact `computeSignature`/`setSignature`/
+`saveSignatures` logic (duplicated in, per this codebase's per-file
+convention — see that file for why `computeSignature` must stay in
+lockstep across all three copies). Without this, a pull-driven keyword
+change would look like a fingerprint mismatch on the very next Publish and
+trigger a real re-upload that just pushes the same data straight back to
+Immich — exactly the wasteful churn the fingerprint system exists to
+eliminate.
+
+## 0.15.0 — 2026-08-10 — new: Pull Titles & Tags from Darkroom (title-only, first-ever catalog write)
+
+First reverse-direction sync this plugin has ever done: a new Library →
+Plug-in Extras menu item, "Pull Titles & Tags from Darkroom" (new file
+`pullFromDarkroom.lua`), pulls a photo's title back FROM Darkroom Log's
+new Library-tab title editor INTO the LR catalog. Everything else in this
+plugin only ever pushes OUT of LR — this exists because LR Classic has no
+push-receiver API, so getting a Darkroom-side edit back into LR has to be
+a manual pull, triggered from the LR side.
+
+New Darkroom Log server endpoint `GET /api/lr-title-export` (x-api-key
+auth, same pattern as `/api/lr-title`) returns only `source==='manual'`
+title-index entries — Library-tab edits, specifically excluding
+`source==='lr'` (already matches LR, nothing to pull) and `source==='scan'`
+(an IPTC byte-scan LR never wrote, no authority claim over it).
+
+**This is the first catalog write this plugin has ever shipped.**
+`setRawMetadata`/`createKeyword`/`addKeyword` have zero prior precedent
+anywhere in this codebase — the one earlier attempt (v0.5.0–v0.6.0's
+`setPropertyForPlugin` inside `withWriteAccessDo`) was ripped out after
+triggering SQLITE_BUSY_SNAPSHOT (error 517; see the v0.6.1 entry below).
+That trigger was specifically a raw sqlite3 shell-out racing LR's own live
+transaction — this file does no sqlite3 shell-out at all, so the
+documented cause doesn't directly apply, but every assumption here is
+unverified in this codebase until proven live. Mitigations shipped
+because of that: **selected-photos-only** (`catalog:getTargetPhotos()`,
+not catalog-wide — same guard as `pushSelected.lua`), one
+`withWriteAccessDo` transaction **per photo** (not one for the whole run)
+wrapped in a protected call, skip-if-already-matching (no write at all if
+LR's title already equals Darkroom's), and per-photo logging so a single
+failure is attributable and doesn't block the rest of the batch.
+
+**First live test caught a real bug**: the write failed on every photo
+with `withWriteAccessDo: must be called from within an LrTask` — even
+though the whole call chain runs inside `LrTasks.startAsyncTask`. Root
+cause: `withWriteAccessDo` yields internally while it waits for the write
+transaction, and plain Lua 5.1 `pcall` (what this file used) can't yield
+across its own boundary — LR surfaces that failure as the misleading
+"not within an LrTask" message rather than a yield error. Fix: use
+`LrTasks.pcall` instead of plain `pcall`, which exists specifically to
+permit a yield inside the protected call. No other file in this codebase
+wraps `withWriteAccessDo` at all, so there was no existing precedent to
+check this against — caught by testing against a real selected photo
+before trusting the feature further, not by inspection.
+
+Verified `photo:setRawMetadata('title', value)` is real writable SDK
+surface (confirmed against the Lightroom SDK reference before shipping —
+this codebase had never used it) — keywords are explicitly NOT writable
+via `setRawMetadata`; that's `addKeyword`/`removeKeyword`, landing in
+v0.16.0 as a separate, later change since it's an independently-risky new
+SDK surface too and conflating both in one release would make a failure
+hard to attribute to a cause.
+
+Also fixed a real bug in `pullFromDarkroom.lua`'s hand-rolled JSON title
+parser before it ever shipped: an escape-aware regex meant to protect
+against literal quotes inside a title mishandled the empty-string-title
+case, corrupting adjacent JSON. Caught by a standalone test harness run
+against sample export payloads (including an empty-title entry) before
+wiring it into the real pull path — simplified to the same `[^"]*`
+non-escape-aware style every other JSON extraction in this codebase
+already uses, which trades "a title containing a literal `"` mis-parses"
+(never happens in practice — Jacob's titles are short evocative names)
+for "empty titles parse correctly" (does happen — a title can legitimately
+be cleared to empty).
+
 ## 0.14.9-diag — 2026-07-13 — end-of-run summary is now a modal, not a bezel
 
 The transient bezel (even at its 10s max) was easy to miss during a big

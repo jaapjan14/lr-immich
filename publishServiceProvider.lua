@@ -25,7 +25,7 @@ local LOG_PATH = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.14.9-diag] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [v0.16.1-diag] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -1090,13 +1090,29 @@ local function replaceViaCopy(publishSettings, jpegPath, oldRemoteId, lrPhoto)
     local copyBody = '{"sourceId":' .. jsonString(oldRemoteId) .. ',"targetId":' .. jsonString(newId) .. '}'
     local copyStatus, copyResp = curlJson('PUT', url .. '/api/assets/copy', apiKey, copyBody)
     if copyStatus ~= 204 then
-        -- newId is live but may be missing album/favorite/tag carryover.
-        -- Do NOT delete oldId in this case — a stray duplicate is
-        -- recoverable, silently losing album/favorite membership isn't.
-        -- Surface loudly so this doesn't get swallowed as a normal failure.
+        -- Do NOT delete oldId in this case — it still holds the albums,
+        -- favorite and tags that the copy was meant to carry over.
+        -- v0.16.1: roll back the new upload. Before this, a failed copy
+        -- left newId live with no LR record pointing at it, so the retry
+        -- produced a second new asset and newId stayed behind as a visible
+        -- duplicate (2026-11-02, 2026-11-01_003_mamiya7: copyAsset got
+        -- "HTTP 0: The network connection was lost"). Trashing it is safe
+        -- whatever the copy actually did server-side: copyAsset only adds
+        -- to the target and never takes anything off the source, and LR's
+        -- remoteId still points at oldRemoteId, which is untouched. Trash
+        -- (force=false), not a hard delete, so it stays recoverable.
+        local rbBody = '{"ids":[' .. jsonString(newId) .. '],"force":false}'
+        local rbStatus, rbResp = curlJson('DELETE', url .. '/api/assets', apiKey, rbBody)
+        local rbNote
+        if rbStatus == 200 or rbStatus == 204 then
+            rbNote = 'new upload ' .. newId .. ' trashed (rolled back); old untouched, retry publish'
+        else
+            rbNote = string.format('ROLLBACK ALSO FAILED (HTTP %s: %s) — new upload %s is a live orphan, trash it by hand; old untouched',
+                tostring(rbStatus), tostring(rbResp), newId)
+        end
         return nil, string.format(
-            'replaceViaCopy: copyAsset FAILED (old=%s new=%s) HTTP %s: %s — new asset is live but old was NOT deleted, needs manual reconciliation',
-            oldRemoteId, newId, tostring(copyStatus), tostring(copyResp))
+            'replaceViaCopy: copyAsset FAILED (old=%s new=%s) HTTP %s: %s — %s',
+            oldRemoteId, newId, tostring(copyStatus), tostring(copyResp), rbNote)
     end
 
     -- Copy succeeded — the UUID change is now real and permanent for any
