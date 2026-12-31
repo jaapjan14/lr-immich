@@ -1,5 +1,23 @@
 # lr-immich changelog
 
+## 0.16.2 — 2026-12-30 — Push Selected renders to a temp folder, not the Desktop
+
+Push Selected handed `LrExportSession` the publish service's settings with no
+destination in them, so LR used its default, `~/Desktop/Untitled Export`. The
+JPEGs were never deleted, and pushing the same photo twice stopped on LR's
+"files already exist" dialog (where "Use Unique Names" would have renamed the
+upload).
+
+Each push now makes its own `lr-immich-push-<date>` folder in the Mac's temp
+area, deletes each JPEG once Immich has answered for it, and removes the folder
+when the push ends, including on cancel or error. A folder left by a crash is
+removed by a later push once it is an hour old. Deleting is limited to folders
+with that name in the temp area.
+
+Photos whose JPEGs would share a name (a `.psd` and `.tif` of one frame,
+virtual copies) are rendered into separate subfolders, so neither can replace
+the other before its upload.
+
 ## 0.16.1 — 2026-11-02 — Failed replace no longer leaves a duplicate in Immich
 
 On Immich v3 the REPLACE path has three steps: upload the new render, then

@@ -50,7 +50,7 @@ local LOG_PATH  = '/tmp/lr-immich.log'
 local function log(msg)
     local f = io.open(LOG_PATH, 'a')
     if f then
-        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.16.1] ' .. tostring(msg) .. '\n')
+        f:write(os.date('%Y-%m-%d %H:%M:%S') .. ' [pushSelected/v0.16.2] ' .. tostring(msg) .. '\n')
         f:close()
     end
 end
@@ -685,8 +685,140 @@ local function replaceViaCopy(url, apiKey, deviceId, libraryId, jpegPath, oldRem
     return newId, nil, origCreatedAt
 end
 
+----------------------------------------------------------------------------
+-- v0.16.2: the rendered JPEGs go to a folder of this push's own in the Mac's
+-- temp area. Before, the session took the publish service's settings as they
+-- were, with no destination, and LR fell back to ~/Desktop/Untitled Export:
+-- the JPEGs piled up there, and a second push stopped on "files already
+-- exist". Each JPEG is deleted once Immich has answered for it, and the
+-- folder when the push ends, however it ends (see the cleanup handler).
+--
+-- Everything deleted here is checked by isInPushDir first: it must be inside
+-- the temp area, in a folder named PUSH_DIR_PREFIX..., never anywhere else.
+----------------------------------------------------------------------------
+local PUSH_DIR_PREFIX = 'lr-immich-push-'
+local STALE_PUSH_DIR_SECONDS = 3600
+
+local function tempRoot()
+    return (LrPathUtils.getStandardFilePath('temp'):gsub('/+$', ''))
+end
+
+local function isPushDir(path)
+    return type(path) == 'string'
+        and LrPathUtils.parent(path) == tempRoot()
+        and LrPathUtils.leafName(path):sub(1, #PUSH_DIR_PREFIX) == PUSH_DIR_PREFIX
+end
+
+local function isInPushDir(path, dir)
+    return isPushDir(dir) and type(path) == 'string'
+        and path:sub(1, #dir + 1) == dir .. '/'
+        and not path:find('/../', 1, true)
+end
+
+-- No yielding calls in here: it runs from a context cleanup handler.
+local function removePushDir(dir)
+    if not isPushDir(dir) then
+        log('  ⚠ temp cleanup: refused, not a push folder: ' .. tostring(dir))
+        return false
+    end
+    if not LrFileUtils.exists(dir) then return true end
+    local function empty(folder)
+        local entries = {}
+        for path in LrFileUtils.directoryEntries(folder) do entries[#entries + 1] = path end
+        for _, path in ipairs(entries) do
+            if isInPushDir(path, dir) then
+                if LrFileUtils.exists(path) == 'directory' then empty(path) end
+                LrFileUtils.delete(path)
+            end
+        end
+    end
+    empty(dir)
+    LrFileUtils.delete(dir)
+    if LrFileUtils.exists(dir) then
+        log('  ⚠ temp cleanup: could not remove ' .. dir .. ' (the next push tries again)')
+        return false
+    end
+    return true
+end
+
+-- Folders a crashed push left. Only ones untouched for an hour: a folder's
+-- date moves with every JPEG written or deleted, so a push still running in
+-- another task is never taken for a leftover.
+local function sweepStalePushDirs()
+    local stale = {}
+    for path in LrFileUtils.directoryEntries(tempRoot()) do
+        if isPushDir(path) then
+            local attrs = LrFileUtils.fileAttributes(path)
+            local modified = attrs and attrs.fileModificationDate
+            if modified and LrDate.currentTime() - modified > STALE_PUSH_DIR_SECONDS then
+                stale[#stale + 1] = path
+            end
+        end
+    end
+    for _, path in ipairs(stale) do
+        if removePushDir(path) then log('  temp cleanup: removed leftover ' .. path) end
+    end
+end
+
+-- Returns the new folder, or nil if it couldn't be made.
+local function createPushDir()
+    local base = LrPathUtils.child(tempRoot(),
+        PUSH_DIR_PREFIX .. os.date('%Y%m%d-%H%M%S'))
+    local dir, n = base, 1
+    while LrFileUtils.exists(dir) do
+        n = n + 1
+        dir = base .. '-' .. n
+    end
+    LrFileUtils.createAllDirectories(dir)
+    if LrFileUtils.exists(dir) ~= 'directory' then return nil end
+    return dir
+end
+
+-- The service's own export settings, sent to `folder` instead. A copy: the
+-- service's settings are left alone.
+--
+-- getPublishSettings() returns one of LR's property tables, which reads
+-- normally by key but shows pairs() little or nothing (2026-12-30: the first
+-- version of this copy came out empty). Its values are under "< contents >",
+-- and LR's own way to list them is its :pairs() method. Each way is tried, and
+-- a copy is used only if it has what decides the server and the JPEG.
+local function copySettings(props)
+    local mustMatch = { 'immichBaseUrl', 'LR_format', 'LR_jpeg_quality' }
+    local ways = {
+        { 'pairs',      function(put) for k, v in pairs(props) do put(k, v) end end },
+        { 'contents',   function(put) for k, v in pairs(props['< contents >']) do put(k, v) end end },
+        { 'own pairs',  function(put) for k, v in props:pairs() do put(k, v) end end },
+    }
+    for _, way in ipairs(ways) do
+        local copy, count = {}, 0
+        local ok = pcall(way[2], function(k, v) copy[k] = v; count = count + 1 end)
+        for _, key in ipairs(mustMatch) do
+            if copy[key] == nil or copy[key] ~= props[key] then ok = false end
+        end
+        log(string.format('  export settings by %s: %d values%s', way[1], count,
+            ok and '' or ' — incomplete'))
+        if ok then return copy end
+    end
+    -- LR's defaults would decide the quality, size and metadata: stop
+    -- rather than upload that.
+    error('lr-immich: could not read the export settings; nothing was pushed')
+end
+
+local function settingsForFolder(props, folder)
+    local settings = copySettings(props)
+    settings.LR_export_destinationType       = 'specificFolder'
+    settings.LR_export_destinationPathPrefix = folder
+    settings.LR_export_destinationPathSuffix = ''
+    settings.LR_export_useSubfolder          = false
+    settings.LR_collisionHandling            = 'overwrite'
+    settings.LR_reimportExportedPhoto        = false
+    settings.LR_export_postProcessing        = 'doNothing'
+    return settings
+end
+
 local function pushSelected()
     LrFunctionContext.callWithContext('pushSelected', function(context)
+        LrDialogs.attachErrorDialogToFunctionContext(context)  -- an error stops the push: say so
         local catalog = LrApplication.activeCatalog()
         local selected = catalog:getTargetPhotos() or {}
         if #selected == 0 then
@@ -779,16 +911,42 @@ local function pushSelected()
         -- own LrExportSession and its own server-version detection. Keyed
         -- by the service object itself (valid as a Lua table key; avoids
         -- depending on an unconfirmed .localIdentifier on service objects).
-        local groups, groupOrder = {}, {}
+        -- v0.16.2: photos whose JPEGs would share a name (a frame's .psd and
+        -- .tif, virtual copies) go in separate groups, each with a folder of
+        -- its own, so neither overwrites the other before it is uploaded.
+        local groupsBySvc, groupOrder = {}, {}
         for _, photo in ipairs(toRender) do
             local entry = entryByPhotoId[photo.localIdentifier]
             local svc = entry.service
-            if not groups[svc] then
-                groups[svc] = { entry = entry, photos = {} }
-                groupOrder[#groupOrder + 1] = svc
+            local name = LrPathUtils.removeExtension(
+                photo:getFormattedMetadata('fileName') or ''):lower()
+            groupsBySvc[svc] = groupsBySvc[svc] or {}
+            local group = nil
+            for _, g in ipairs(groupsBySvc[svc]) do
+                if not g.names[name] then group = g; break end
             end
-            table.insert(groups[svc].photos, photo)
+            if not group then
+                group = { entry = entry, photos = {}, names = {} }
+                table.insert(groupsBySvc[svc], group)
+                groupOrder[#groupOrder + 1] = group
+            end
+            group.names[name] = true
+            table.insert(group.photos, photo)
         end
+
+        sweepStalePushDirs()
+        local pushDir = createPushDir()
+        if not pushDir then
+            log('  ✗ could not make a temp folder in ' .. tempRoot() .. ' — nothing pushed')
+            LrDialogs.message('Push to Immich',
+                'Could not make a temporary folder for the JPEGs. Nothing was pushed.', 'critical')
+            return
+        end
+        log('  temp folder: ' .. pushDir)
+        -- Runs when this context ends: finished, canceled or stopped by an error.
+        context:addCleanupHandler(function()
+            if removePushDir(pushDir) then log('  temp folder removed') end
+        end)
 
         local progress = LrProgressScope {
             title = string.format('Re-publishing %d photo%s to Immich',
@@ -802,8 +960,7 @@ local function pushSelected()
         -- keywords) on upload with ZERO sidecar writes. This is what makes
         -- "Push Selected" honor develop changes too (the old path skipped them).
         local doneCount = 0
-        for _, svc in ipairs(groupOrder) do
-            local group = groups[svc]
+        for groupIndex, group in ipairs(groupOrder) do
             local gUrl, gApiKey = group.entry.url, group.entry.apiKey
             local gDeviceId, gLibraryId = group.entry.deviceId, group.entry.libraryId
             local groupReplaced = 0
@@ -815,9 +972,11 @@ local function pushSelected()
             log(string.format('  [%s] server version detected: %s%s', gUrl, tostring(serverMajor),
                 serverMajor and serverMajor >= 3 and ' — using v3 copy-based replace' or ' — using legacy PUT /original replace'))
 
+            local groupDir = LrPathUtils.child(pushDir, tostring(groupIndex))
+            LrFileUtils.createAllDirectories(groupDir)
             local exportSession = LrExportSession {
                 photosToExport = group.photos,
-                exportSettings = group.entry.props,
+                exportSettings = settingsForFolder(group.entry.props, groupDir),
             }
 
             for _, rendition in exportSession:renditions() do
@@ -871,6 +1030,16 @@ local function pushSelected()
                             log('    ✗ replace failed: ' .. tostring(err))
                             stats.failed = stats.failed + 1
                         end
+                    end
+                end
+
+                -- Immich has answered (or the photo failed): its JPEG is done
+                -- with either way, as the next push renders it again.
+                if success then
+                    if isInPushDir(pathOrMsg, pushDir) then
+                        LrFileUtils.delete(pathOrMsg)
+                    else
+                        log('    ⚠ rendered outside the temp folder, left there: ' .. tostring(pathOrMsg))
                     end
                 end
 
